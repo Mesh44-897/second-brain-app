@@ -1,0 +1,41 @@
+# Python environment and generated files
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.config/
+
+# Credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+auth.json
+*.pem
+*.key
+
+# Private databases and logs
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.log
+
+# Private data must stay outside this repository
+projects/
+backup/
+second-brain-data/
+private-data/
+models/
+
+# Personal development diary (kept local only)
+docs/PROGRESS.md
+docs/TODO.md
+
+# Browser E2E failure artifacts
+tests/e2e/artifacts/
+
+# macOS metadata
+.DS_Store

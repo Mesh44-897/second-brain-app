@@ -1,0 +1,269 @@
+import os
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+E2E_DIR = Path(__file__).resolve().parent
+ARTIFACTS_DIR = E2E_DIR / "artifacts"
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _http_get(url: str, timeout: float = 2.0) -> tuple[int, bytes]:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(url, timeout=timeout) as response:
+        return response.status, response.read()
+
+
+def _wait_for_http(
+    url: str,
+    timeout: float,
+    process: subprocess.Popen | None = None,
+    log_path: Path | None = None,
+) -> None:
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        if process is not None and process.poll() is not None:
+            log_tail = ""
+            if log_path and log_path.exists():
+                log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+            raise RuntimeError(
+                f"Process exited early while waiting for {url}.\n{log_tail}"
+            )
+        try:
+            status, _ = _http_get(url)
+            if status == 200:
+                return
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            last_error = exc
+        time.sleep(0.25)
+    raise RuntimeError(f"Timed out waiting for {url}: {last_error}")
+
+
+def _stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+@pytest.fixture(scope="session")
+def fake_ollama():
+    port = _free_port()
+    log_path = ARTIFACTS_DIR / "fake_ollama.log"
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    log_handle = log_path.open("w", encoding="utf-8")
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(E2E_DIR / "fake_ollama.py"),
+            "--port",
+            str(port),
+        ],
+        cwd=ROOT,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        _wait_for_http(
+            f"http://127.0.0.1:{port}/",
+            timeout=15,
+            process=process,
+            log_path=log_path,
+        )
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        _stop_process(process)
+        log_handle.close()
+
+
+@pytest.fixture()
+def stack(tmp_path, fake_ollama):
+    backend_port = _free_port()
+    frontend_port = _free_port()
+    data_dir = tmp_path / "data"
+    backup_dir = tmp_path / "backup"
+    data_dir.mkdir()
+
+    backend_log = tmp_path / "backend.log"
+    frontend_log = tmp_path / "frontend.log"
+    backend_handle = backend_log.open("w", encoding="utf-8")
+    frontend_handle = frontend_log.open("w", encoding="utf-8")
+
+    backend_env = os.environ.copy()
+    backend_env.update(
+        {
+            "SB_AUTH_FILE": str(data_dir / "auth.json"),
+            "SB_DB_PATH": str(data_dir / "second_brain.db"),
+            "SB_PROJECTS_ROOT": str(data_dir / "projects"),
+            "SB_TRASH_ROOT": str(data_dir / "trash"),
+            "SB_QDRANT_PATH": str(data_dir / "qdrant_storage"),
+            "SB_BACKUP_ROOT": str(backup_dir),
+            "OLLAMA_BASE_URL": fake_ollama,
+            "OLLAMA_CHAT_MODEL": "e2e-test-model",
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
+
+    backend_command = [
+        sys.executable,
+        str(E2E_DIR / "fake_backend.py"),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(backend_port),
+    ]
+    backend = subprocess.Popen(
+        backend_command,
+        cwd=ROOT,
+        env=backend_env,
+        stdout=backend_handle,
+        stderr=subprocess.STDOUT,
+    )
+
+    def restart_backend() -> None:
+        nonlocal backend
+        _stop_process(backend)
+        backend = subprocess.Popen(
+            backend_command,
+            cwd=ROOT,
+            env=backend_env,
+            stdout=backend_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_http(
+            f"http://127.0.0.1:{backend_port}/health",
+            timeout=30,
+            process=backend,
+            log_path=backend_log,
+        )
+
+    frontend_env = os.environ.copy()
+    frontend_env.update(
+        {
+            "SB_API_BASE": f"http://127.0.0.1:{backend_port}",
+            "PYTHONUNBUFFERED": "1",
+        }
+    )
+
+    frontend = None
+    try:
+        _wait_for_http(
+            f"http://127.0.0.1:{backend_port}/health",
+            timeout=30,
+            process=backend,
+            log_path=backend_log,
+        )
+        frontend = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "streamlit",
+                "run",
+                "frontend/app.py",
+                "--server.address=127.0.0.1",
+                "--server.port",
+                str(frontend_port),
+                "--server.headless=true",
+                "--server.fileWatcherType=none",
+                "--browser.gatherUsageStats=false",
+            ],
+            cwd=ROOT,
+            env=frontend_env,
+            stdout=frontend_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for_http(
+            f"http://127.0.0.1:{frontend_port}/_stcore/health",
+            timeout=45,
+            process=frontend,
+            log_path=frontend_log,
+        )
+        yield SimpleNamespace(
+            frontend_url=f"http://127.0.0.1:{frontend_port}",
+            api_base=f"http://127.0.0.1:{backend_port}",
+            data_dir=data_dir,
+            backup_dir=backup_dir,
+            backend_log=backend_log,
+            frontend_log=frontend_log,
+            backend=backend,
+            frontend=frontend,
+            restart_backend=restart_backend,
+        )
+    finally:
+        if frontend is not None:
+            _stop_process(frontend)
+        _stop_process(backend)
+        backend_handle.close()
+        frontend_handle.close()
+
+
+@pytest.fixture(scope="session")
+def browser():
+    with sync_playwright() as playwright:
+        browser_instance = playwright.chromium.launch(headless=True)
+        yield browser_instance
+        browser_instance.close()
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    report = outcome.get_result()
+    setattr(item, f"rep_{report.when}", report)
+
+
+@pytest.fixture()
+def page(request, browser, stack):
+    context = browser.new_context(viewport={"width": 1500, "height": 1100})
+    context.tracing.start(screenshots=True, snapshots=True, sources=True)
+    page_instance = context.new_page()
+    page_instance.set_default_timeout(15_000)
+    page_instance.set_default_navigation_timeout(30_000)
+    yield page_instance
+
+    rep_call = getattr(request.node, "rep_call", None)
+    failed = bool(rep_call and rep_call.failed)
+    ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = request.node.name.replace("/", "_").replace("::", "_")
+    if failed:
+        try:
+            page_instance.screenshot(
+                path=str(ARTIFACTS_DIR / f"{safe_name}.png"),
+                full_page=True,
+            )
+            context.tracing.stop(path=str(ARTIFACTS_DIR / f"{safe_name}-trace.zip"))
+        except Exception:
+            context.tracing.stop()
+        log_parts = []
+        for label, log_path in (
+            ("BACKEND", stack.backend_log),
+            ("FRONTEND", stack.frontend_log),
+        ):
+            if log_path.exists():
+                tail = log_path.read_text(encoding="utf-8", errors="replace")[-5000:]
+                log_parts.append(f"===== {label} LOG TAIL =====\n{tail}")
+        (ARTIFACTS_DIR / f"{safe_name}-logs.txt").write_text(
+            "\n\n".join(log_parts), encoding="utf-8"
+        )
+    else:
+        context.tracing.stop()
+    context.close()
