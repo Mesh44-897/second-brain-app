@@ -13,6 +13,10 @@ you explicitly approve a public web search query.
 - **Projects & Markdown files** - create projects, browse and edit Markdown
   files with live preview, save atomically with stale-edit protection, and move
   files to a recoverable trash.
+- **Safe project deletion** - delete a project from the sidebar or CLI after
+  typing its exact display name; the folder moves to recoverable trash, search
+  indexes and pending proposals are cleaned up, and chat threads/backups stay
+  intact.
 - **Brain Dump** - capture long, unstructured notes into a project as
   timestamped Markdown that immediately becomes searchable.
 - **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
@@ -75,7 +79,7 @@ Key backend modules:
 | Module | Responsibility |
 |---|---|
 | `backend/main.py` | FastAPI routes, chat flow, retrieval orchestration, backups API |
-| `backend/projects.py` | Project registry, safe path resolution, atomic writes |
+| `backend/projects.py` | Project registry, safe path resolution, atomic writes, safe deletion + trash + CLI |
 | `backend/files.py` | File list/read/write, SHA-256 checks, recoverable trash |
 | `backend/brain_dumps.py` | Timestamped Markdown brain dumps |
 | `backend/keyword_index.py` | Chunking + SQLite FTS5 BM25 keyword search |
@@ -166,6 +170,24 @@ bash scripts/ops.sh status
   app so stored vectors are regenerated.
 - You can compare candidate models with `python tests/evals/run_evals.py --model <name>`.
 
+## Deleting a project
+
+Select a project in the sidebar, open **Delete Project**, type its exact
+display name, press Enter, then click **Delete Project Permanently**. Files are
+moved intact to `second-brain-data/trash/projects/<trash-id>/` with a
+`metadata.json`. The project row, FTS5/Qdrant index entries, and pending file
+proposals for it are removed; existing chat threads and backup snapshots are
+kept. Recovery is manual on disk (there is no in-app restore for projects yet).
+
+The same backend deletion function is available from the local CLI:
+
+```bash
+python -m backend.projects delete 2026/bench --confirm "Bench"
+```
+
+Use `--help` for optional `--projects-root`, `--db-path`, `--trash-root`, and
+`--qdrant-path` overrides (useful for isolated testing).
+
 ## Tests and evals
 
 All automated tests use temporary directories and fake local services, they
@@ -175,9 +197,9 @@ never touch your real projects or database.
 source .venv/bin/activate
 uv pip install -r requirements-dev.txt
 
-python -m pytest tests --ignore=tests/e2e -q   # 50 unit/API tests
+python -m pytest tests --ignore=tests/e2e -q   # 57 unit/API tests
 playwright install chromium
-python -m pytest tests/e2e -q                  # 16 browser E2E tests
+python -m pytest tests/e2e -q                  # 18 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark
 ```
 
@@ -236,7 +258,6 @@ requirements-dev.txt  Test/dev dependencies
 
 - Apple Notes integration via a local MCP server (read/search/summarise and
   approval-gated create/edit/delete), planned as a future milestone.
-- In-app **Delete Project** with typed confirmation and recoverable trash.
 - Optional OCR/PDF attachment indexing.
 
 ## License

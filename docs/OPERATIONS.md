@@ -128,7 +128,28 @@ current snapshot list. The same actions are available via authenticated
 loopback API endpoints (`GET/POST /api/backups`,
 `POST /api/backups/<snapshot>/verify`).
 
-## 3. Restore runbook
+## 3. Deleting a project safely
+
+- **In the UI:** select the project in the sidebar, open **Delete Project**,
+  type its exact display name, press Enter, then click **Delete Project
+  Permanently**.
+- **CLI:** uses the same deletion function and confirmation check:
+  ```bash
+  cd ~/second-brain-app
+  .venv/bin/python -m backend.projects delete 2026/bench --confirm "Bench"
+  ```
+- The project folder moves intact to
+  `second-brain-data/trash/projects/<trash-id>/` and `metadata.json` records
+  the original project details. The registry row, FTS5/Qdrant index entries,
+  and pending file proposals for that project are removed. Existing chat
+  threads and backup snapshots are left untouched.
+- Recovery is manual on disk (there is no in-app project restore yet). Move the
+  saved folder back from the project trash folder, or restore a backup snapshot
+  from before the deletion. Moving a folder back does not re-register it: create
+  the project again in the UI (same year/slug) and copy the recovered files in,
+  then click **Reindex Search**.
+
+## 4. Restore runbook
 
 Restoring replaces the live `projects/` and `second-brain-data/` folders.
 
@@ -169,7 +190,7 @@ SNAP="$(.venv/bin/python -m backend.backups list | python3 -c 'import json,sys; 
 .venv/bin/python -m backend.backups restore "$SNAP" --target-root ~/second-brain-app --force
 ```
 
-## 4. Restore drill (safe, no live data touched)
+## 5. Restore drill (safe, no live data touched)
 
 Run a restore drill into a temporary target (omit `--force`):
 
@@ -193,7 +214,7 @@ Checklist for a drill:
 Run a drill monthly or after any schema/storage change. The automated test
 suite (`tests/test_backup_restore.py`) performs this round trip on every run.
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Check / fix |
 |---|---|

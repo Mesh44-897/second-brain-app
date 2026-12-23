@@ -35,6 +35,16 @@ def api_post(path: str, payload: dict) -> httpx2.Response:
         trust_env=False,
     )
 
+def api_delete(path: str, payload: dict) -> httpx2.Response:
+    return httpx2.request(
+        "DELETE",
+        f"{API_BASE}{path}",
+        json=payload,
+        headers=auth_headers(),
+        timeout=60.0,
+        trust_env=False,
+    )
+
 def response_error_detail(resp: httpx2.Response, fallback: str) -> str:
     """Extract a clear error message even when a server returns non-JSON text."""
     try:
@@ -88,6 +98,7 @@ for key, default in (
     ("active_tab", "files"),
     ("pending_tab", None),
     ("chat_notice", None),
+    ("project_notice", None),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
@@ -162,6 +173,7 @@ with st.sidebar:
         st.session_state.last_sources = []
         st.session_state.last_research_output = None
         st.session_state.chat_notice = None
+        st.session_state.project_notice = None
         st.session_state.active_tab = "files"
         st.session_state.pending_tab = None
         st.session_state.pop("workspace_tabs", None)
@@ -169,6 +181,9 @@ with st.sidebar:
 
     st.divider()
     st.header("Projects")
+    project_notice = st.session_state.pop("project_notice", None)
+    if project_notice:
+        st.success(project_notice)
     proj_resp = api_get("/api/projects")
     if proj_resp.status_code == 401:
         st.session_state.auth_token = None
@@ -219,6 +234,50 @@ with st.sidebar:
                 else:
                     st.error(
                         response_error_detail(res, "Could not create project.")
+                    )
+
+    if selected_project:
+        with st.expander("Delete Project"):
+            del_year, del_slug = selected_project["relative_path"].split("/", 1)
+            st.warning(
+                f"Delete **{selected_project['display_name']}** "
+                f"(`projects/{selected_project['relative_path']}/`)?\n\n"
+                "The project folder moves to recoverable trash. Its registry "
+                "and search index entries are removed, and pending file "
+                "proposals for it are discarded. Chat threads and backup "
+                "snapshots are kept."
+            )
+            st.caption(
+                f"Type `{selected_project['display_name']}` and press Enter "
+                "to enable deletion."
+            )
+            confirm_display_name = st.text_input(
+                "Confirm project name",
+                key=f"delete_project_confirm_{selected_project['id']}",
+            )
+            if st.button(
+                "Delete Project Permanently",
+                key=f"delete_project_button_{selected_project['id']}",
+                disabled=(
+                    confirm_display_name.strip()
+                    != selected_project["display_name"]
+                ),
+            ):
+                delete_resp = api_delete(
+                    f"/api/projects/{del_year}/{del_slug}",
+                    {"confirm_display_name": confirm_display_name},
+                )
+                if delete_resp.status_code == 200:
+                    deleted_meta = delete_resp.json().get("deleted", {})
+                    st.session_state.last_sources = []
+                    st.session_state.project_notice = (
+                        f"Deleted project '{selected_project['display_name']}'. "
+                        f"Recoverable trash: {deleted_meta.get('trash_dir', '')}"
+                    )
+                    st.rerun()
+                else:
+                    st.error(
+                        response_error_detail(delete_resp, "Delete failed.")
                     )
 
     if st.button("Reindex Search"):
