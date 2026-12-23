@@ -10,29 +10,29 @@ you explicitly approve a public web search query.
 
 ## What it does
 
-- **Projects & Markdown files** — create projects, browse and edit Markdown
+- **Projects & Markdown files** - create projects, browse and edit Markdown
   files with live preview, save atomically with stale-edit protection, and move
   files to a recoverable trash.
-- **Brain Dump** — capture long, unstructured notes into a project as
+- **Brain Dump** - capture long, unstructured notes into a project as
   timestamped Markdown that immediately becomes searchable.
-- **Hybrid local RAG chat** — combines SQLite FTS5 keyword search with Qdrant
+- **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
   semantic vectors (Ollama embeddings), fuses results with Reciprocal Rank
   Fusion, and answers with citations to the exact source files.
-- **Human-approved writes** — the model can propose file edits, but nothing is
+- **Human-approved writes** - the model can propose file edits, but nothing is
   written until you approve a preview. Proposals are single-use, SHA-256 bound,
   and refuse to apply if the target file changed since the preview.
-- **Controlled public research** — when a question needs live web information,
+- **Controlled public research** - when a question needs live web information,
   the app proposes a short, generic search query for approval. Only that exact
   query is sent to DuckDuckGo, and the response is shown before it is
   summarised locally.
-- **Local authentication** — a single local account with PBKDF2-HMAC-SHA256
+- **Local authentication** - a single local account with PBKDF2-HMAC-SHA256
   password hashing and bearer session tokens.
-- **Rolling backups & restore** — daily snapshots of `projects/` and
+- **Rolling backups & restore** - daily snapshots of `projects/` and
   `second-brain-data/` into `backup/` with SHA-256 manifests, WAL-safe SQLite
   copies, 7-day retention, verification, and a safe restore workflow.
-- **macOS launchd operations** — backend, frontend, and daily backup agents
+- **macOS launchd operations** - backend, frontend, and daily backup agents
   bound to loopback only, managed with `scripts/ops.sh`.
-- **Single-source model configuration** — change chat or embedding models in
+- **Single-source model configuration** - change chat or embedding models in
   one place (`config.env`) and restart.
 
 ## Screenshots
@@ -161,7 +161,7 @@ bash scripts/ops.sh restart
 bash scripts/ops.sh status
 ```
 
-- Changing the **chat model** needs a restart only — no reindexing.
+- Changing the **chat model** needs a restart only - no reindexing.
 - Changing the **embedding model** requires clicking **Reindex Search** in the
   app so stored vectors are regenerated.
 - You can compare candidate models with `python tests/evals/run_evals.py --model <name>`.
@@ -241,4 +241,4 @@ requirements-dev.txt  Test/dev dependencies
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT - see [LICENSE](LICENSE).
