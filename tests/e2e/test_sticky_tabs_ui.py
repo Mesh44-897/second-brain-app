@@ -111,3 +111,33 @@ def test_sticky_tabs_scroll_reset_and_pending_approval_highlight(page, stack) ->
     )
     cleared_style = _tab_style(page.get_by_role("tab", name="Pending Approvals (0)"))
     assert cleared_style["color"] != "rgb(180, 83, 9)"
+
+
+def test_sticky_tab_bar_uses_dark_theme_background(page, stack) -> None:
+    page.emulate_media(color_scheme="dark")
+    setup_account(page, stack.frontend_url)
+
+    styles = page.evaluate(
+        """() => {
+            const app = document.querySelector('[data-testid="stApp"]');
+            const tablist = document.querySelector(
+                '[data-testid="stTabs"] [role="tablist"]'
+            );
+            const tabs = Array.from(
+                document.querySelectorAll('[data-testid="stTabs"] [role="tab"]')
+            );
+            return {
+                appBackground: getComputedStyle(app).backgroundColor,
+                tablistBackground: getComputedStyle(tablist).backgroundColor,
+                tablistPosition: getComputedStyle(tablist).position,
+                tabColors: tabs.map(tab => {
+                    const p = tab.querySelector('p') || tab;
+                    return getComputedStyle(p).color;
+                }),
+            };
+        }"""
+    )
+    assert styles["tablistPosition"] == "sticky"
+    assert styles["tablistBackground"] == styles["appBackground"]
+    assert styles["tablistBackground"] == "rgb(23, 22, 20)"
+    assert all(color != styles["tablistBackground"] for color in styles["tabColors"])
