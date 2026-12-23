@@ -17,6 +17,9 @@ you explicitly approve a public web search query.
   typing its exact display name; the folder moves to recoverable trash, search
   indexes and pending proposals are cleaned up, and chat threads/backups stay
   intact.
+- **Always-visible workspace tabs** - the tab bar stays pinned while scrolling,
+  highlights **Pending Approvals** when proposals are waiting, and returns to
+  the top when you switch tabs.
 - **Brain Dump** - capture long, unstructured notes into a project as
   timestamped Markdown that immediately becomes searchable.
 - **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
@@ -199,7 +202,7 @@ uv pip install -r requirements-dev.txt
 
 python -m pytest tests --ignore=tests/e2e -q   # 57 unit/API tests
 playwright install chromium
-python -m pytest tests/e2e -q                  # 18 browser E2E tests
+python -m pytest tests/e2e -q                  # 19 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark
 ```
 

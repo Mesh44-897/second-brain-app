@@ -74,6 +74,55 @@ def response_error_detail(resp: httpx2.Response, fallback: str) -> str:
 
 TAB_IDS = ("files", "dump", "chat", "approvals", "trash", "backups")
 
+WORKSPACE_TAB_CSS = """
+.st-key-workspace_tabs [role="tablist"] {
+    position: sticky;
+    top: 3.75rem;
+    z-index: 999;
+    background-color: var(--background-color, #ffffff);
+    box-shadow: 0 1px 0 rgba(49, 51, 63, 0.15);
+}
+"""
+
+PENDING_APPROVALS_TAB_CSS = """
+.st-key-workspace_tabs [role="tablist"] [role="tab"]:nth-child(4) {
+    color: #b45309 !important;
+    background-color: rgba(245, 158, 11, 0.16);
+    border-radius: 0.4rem;
+    font-weight: 700;
+}
+.st-key-workspace_tabs [role="tablist"] [role="tab"]:nth-child(4) p {
+    color: #b45309 !important;
+    font-weight: 700;
+}
+"""
+
+WORKSPACE_TAB_SCROLL_SCRIPT = """
+<script>
+(() => {
+  if (window.__sbWorkspaceTabScroll) return;
+  const resetScroll = () => {
+    const main = document.querySelector('[data-testid="stMain"]');
+    if (main) {
+      main.scrollTop = 0;
+      main.scrollLeft = 0;
+    }
+    window.scrollTo(0, 0);
+  };
+  document.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const tab = target.closest('[data-testid="stTabs"] [role="tab"]');
+    if (!tab || tab.getAttribute("aria-selected") === "true") return;
+    requestAnimationFrame(resetScroll);
+    window.setTimeout(resetScroll, 150);
+    window.setTimeout(resetScroll, 450);
+  }, true);
+  window.__sbWorkspaceTabScroll = true;
+})();
+</script>
+"""
+
 def workspace_tab_labels(total_pending: int) -> list[str]:
     return [
         "Files & Editor",
@@ -335,6 +384,13 @@ pending_research = (
     research_resp.json().get("requests", []) if research_resp.status_code == 200 else []
 )
 total_pending = len(pending_files) + len(pending_research)
+
+pending_css = PENDING_APPROVALS_TAB_CSS if total_pending else ""
+st.markdown(
+    f"<style>{WORKSPACE_TAB_CSS}{pending_css}</style>",
+    unsafe_allow_html=True,
+)
+st.html(WORKSPACE_TAB_SCROLL_SCRIPT, unsafe_allow_javascript=True)
 
 workspace_labels = workspace_tab_labels(total_pending)
 pending_tab = st.session_state.pop("pending_tab", None)
