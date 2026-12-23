@@ -2,7 +2,7 @@
 
 A local-first, private AI workspace for your project notes and Markdown files.
 Everything runs on your Mac and listens only on the loopback interface
-(`127.0.0.1`). Local models are served by [Ollama](https://ollama.com); no
+(`127.0.0.1`). Local models are served by [Ollama](https://ollama.com), no
 cloud AI service is required, and your notes never leave your machine unless
 you explicitly approve a public web search query.
 
@@ -89,7 +89,7 @@ Key backend modules:
 
 ## Requirements
 
-- macOS (launchd scripts and permissions are macOS-specific; the Python app
+- macOS (launchd scripts and permissions are macOS-specific, the Python app
   itself is standard FastAPI + Streamlit)
 - Python 3.12 and [uv](https://docs.astral.sh/uv/)
 - [Ollama](https://ollama.com) with local models pulled (defaults:
@@ -135,7 +135,7 @@ bash scripts/install_launchd.sh   # install + load backend, frontend, daily back
 bash scripts/ops.sh status        # agent state + loopback health checks
 bash scripts/ops.sh restart       # restart backend and frontend
 bash scripts/ops.sh backup        # create a snapshot now
-bash scripts/uninstall_launchd.sh # unload agents; data and logs are kept
+bash scripts/uninstall_launchd.sh # unload agents, data and logs are kept
 ```
 
 See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations, backup,
@@ -168,7 +168,7 @@ bash scripts/ops.sh status
 
 ## Tests and evals
 
-All automated tests use temporary directories and fake local services; they
+All automated tests use temporary directories and fake local services, they
 never touch your real projects or database.
 
 ```bash
@@ -198,7 +198,7 @@ python tests/e2e/live_smoke.py
   local account. It is excluded from backups and never leaves the machine.
 - **No cloud AI:** chat and embeddings are computed by local Ollama models.
 - **Explicit public research gate:** web search is never silent. The exact
-  outgoing query is shown for approval and should contain no private details;
+  outgoing query is shown for approval and should contain no private details,
   the model is instructed to sanitize queries and failures do not queue raw
   private questions.
 - **Human approval for writes:** model-suggested file changes are pending
