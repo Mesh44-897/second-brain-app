@@ -51,6 +51,7 @@ from backend.projects import (
     ProjectConflictError,
     SecurityPathError,
     create_project,
+    delete_project,
     list_projects,
 )
 from backend.research import (
@@ -157,6 +158,9 @@ class CreateProjectRequest(BaseModel):
     description: str = ""
     is_private: bool = True
     starter_files: list[str] | None = None
+
+class DeleteProjectRequest(BaseModel):
+    confirm_display_name: str
 
 class CreateBrainDumpRequest(BaseModel):
     content: str
@@ -606,6 +610,31 @@ def api_create_project(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {"project": project}
+
+@app.delete("/api/projects/{year}/{slug}")
+def api_delete_project(
+    year: int,
+    slug: str,
+    request: DeleteProjectRequest,
+    _user: str = Depends(require_auth),
+):
+    try:
+        metadata = delete_project(
+            f"{year}/{slug}",
+            confirm_display_name=request.confirm_display_name,
+            projects_root=get_projects_root(),
+            db_path=get_db_path(),
+            trash_root=get_trash_root(),
+            qdrant_path=get_qdrant_path(),
+        )
+    except SecurityPathError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return {"deleted": metadata}
 
 @app.get("/api/projects/{year}/{slug}/brain-dumps")
 def api_list_brain_dumps(

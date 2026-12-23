@@ -245,10 +245,15 @@ def send_chat(page: Page, message: str) -> None:
         "Ask across your projects or request a public search..."
     )
     send_button = page.get_by_role("button", name="Send message")
-    for _attempt in range(4):
+    for _attempt in range(5):
         _wait_for_streamlit_idle(page)
-        chat_input.fill(message)
-        expect(chat_input).to_have_value(message, timeout=5_000)
+        try:
+            chat_input.fill(message)
+            expect(chat_input).to_have_value(message, timeout=2_000)
+        except Exception:
+            # A delayed Streamlit rerun can clear the draft input; retry.
+            page.wait_for_timeout(300)
+            continue
         if send_button.is_enabled():
             send_button.click()
         else:

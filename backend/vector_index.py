@@ -95,12 +95,17 @@ def sync_vector_index(
 
     client = QdrantClient(path=str(qdrant_path))
     try:
-        if force_rebuild and COLLECTION_NAME in {
+        collection_exists = COLLECTION_NAME in {
             c.name for c in client.get_collections().collections
-        }:
+        }
+        if force_rebuild and collection_exists:
             client.delete_collection(COLLECTION_NAME)
+            collection_exists = False
 
         if not desired_points:
+            # Remove orphaned vectors when the last project/file disappears.
+            if collection_exists:
+                client.delete_collection(COLLECTION_NAME)
             return {"indexed_chunks": 0}
 
         texts = [item[1]["content"] for item in desired_points]
@@ -127,6 +132,55 @@ def sync_vector_index(
         return {"indexed_chunks": len(points)}
     finally:
         client.close()
+
+def delete_project_vectors(
+    project_id: str | None = None,
+    project_rel_path: str | None = None,
+    qdrant_path: Path = DEFAULT_QDRANT_PATH,
+) -> dict:
+    """Remove stored Qdrant points for a project without calling Ollama."""
+    if not project_id and not project_rel_path:
+        raise ValueError("project_id or project_rel_path is required.")
+    if not qdrant_path.is_dir():
+        return {"deleted_points": 0}
+
+    client = QdrantClient(path=str(qdrant_path))
+    try:
+        if COLLECTION_NAME not in {
+            c.name for c in client.get_collections().collections
+        }:
+            return {"deleted_points": 0}
+
+        matching_ids: list[str] = []
+        offset = None
+        while True:
+            records, next_offset = client.scroll(
+                collection_name=COLLECTION_NAME,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for record in records:
+                payload = record.payload or {}
+                if (project_id and payload.get("project_id") == project_id) or (
+                    project_rel_path
+                    and payload.get("project_rel_path") == project_rel_path
+                ):
+                    matching_ids.append(str(record.id))
+            if next_offset is None:
+                break
+            offset = next_offset
+
+        if matching_ids:
+            client.delete(
+                collection_name=COLLECTION_NAME,
+                points_selector=matching_ids,
+            )
+        return {"deleted_points": len(matching_ids)}
+    finally:
+        client.close()
+
 
 def search_vector_chunks(
     query: str,
