@@ -79,8 +79,14 @@ WORKSPACE_TAB_CSS = """
     position: sticky;
     top: 3.75rem;
     z-index: 999;
-    background-color: var(--background-color, #ffffff);
+    background-color: #ffffff;
     box-shadow: 0 1px 0 rgba(49, 51, 63, 0.15);
+}
+@media (prefers-color-scheme: dark) {
+    .st-key-workspace_tabs [role="tablist"] {
+        background-color: rgb(23, 22, 20);
+        box-shadow: 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
 }
 """
 
