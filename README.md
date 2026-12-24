@@ -32,6 +32,14 @@ you explicitly approve a public web search query.
   are waiting, and returns to the top when you switch tabs.
 - **Brain Dump** - capture long, unstructured notes into a project as
   timestamped Markdown that immediately becomes searchable.
+- **Apple Notes integration** - a bundled local stdio MCP server mirrors Apple
+  Notes through AppleScript into the same local search stack. Chat can search
+  `Projects` (default), `Notes`, or `Both`, with deterministic phrases such as
+  "In my notes..." and citations like
+  `[Source: Apple Notes / iCloud / Notes / Title]`. Locked notes are skipped and
+  counted, notes with attachments are flagged, and create/edit/delete writes
+  require approval (delete moves to `Recently Deleted` or `Second Brain Trash`,
+  never permanent deletion).
 - **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
   semantic vectors (Ollama embeddings), fuses results with Reciprocal Rank
   Fusion, and answers with citations to the exact source files.
@@ -79,9 +87,11 @@ Streamlit frontend (frontend/app.py)
   ▼
 FastAPI backend (backend/main.py)
   ├── SQLite (second-brain-data/second_brain.db): projects, conversations,
-  │   messages, approvals, research logs, FTS5 keyword index
+  │   messages, approvals, research logs, FTS5 keyword index, Apple Notes mirror
   ├── Qdrant local storage (second-brain-data/qdrant_storage/): embeddings
   ├── Local files (projects/): your Markdown notes, brain dumps, and images
+  ├── Apple Notes MCP (stdio): backend/notes_mcp.py client -> local
+  │   backend/notes_server.py AppleScript server -> Notes.app (source of truth)
   ├── Backups (backup/): rolling verified snapshots
   ├── Ollama on 127.0.0.1:11434: local chat, embedding, and vision models
   └── DuckDuckGo (only after explicit approval of a sanitized query)
@@ -103,12 +113,20 @@ Key backend modules:
 | `backend/research.py` | Public search proposals, query sanitization gate, DuckDuckGo |
 | `backend/auth.py` | Local password hashing and session tokens |
 | `backend/backups.py` | Rolling snapshots, manifest verification, safe restore |
-| `backend/config.py` | Single-source model/Ollama configuration |
+| `backend/notes_mcp.py` | Minimal stdio MCP client with timeouts and crash restart |
+| `backend/notes_server.py` | Local AppleScript MCP server for Apple Notes |
+| `backend/notes_index.py` | Notes mirror, FTS5/Qdrant indexes, hybrid retrieval |
+| `backend/notes_service.py` | Notes sync scheduling/status/staleness |
+| `backend/notes_approvals.py` | Approval-gated Apple Notes create/edit/delete |
+| `backend/notes_text.py` | Apple Notes HTML to searchable text conversion |
+| `backend/config.py` | Single-source model/Ollama/Notes configuration |
 
 ## Requirements
 
-- macOS (launchd scripts and permissions are macOS-specific, the Python app
-  itself is standard FastAPI + Streamlit)
+- macOS (launchd scripts, Apple Notes integration, and permissions are
+  macOS-specific, the Python app itself is standard FastAPI + Streamlit)
+- Apple Notes.app for the optional Notes mirror (first sync needs macOS
+  Automation permission for the Python/backend process)
 - Python 3.12 and [uv](https://docs.astral.sh/uv/)
 - [Ollama](https://ollama.com) with local models pulled (defaults:
   `qwen3:8b` for chat, `nomic-embed-text` for embeddings, and `qwen3-vl:8b`
@@ -146,7 +164,9 @@ python -m streamlit run frontend/app.py \
 
 Open <http://127.0.0.1:8501> and create your local account on first visit.
 Private data directories (`projects/`, `second-brain-data/`, `backup/`) are
-created on first use and ignored by Git.
+created on first use and ignored by Git. The backend starts an Apple Notes
+mirror sync in the background; the first real sync asks macOS for permission to
+control Notes.app (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
 
 ### Run in the background with launchd (optional, macOS)
 
@@ -155,6 +175,7 @@ bash scripts/install_launchd.sh   # install + load backend, frontend, daily back
 bash scripts/ops.sh status        # agent state + loopback health checks
 bash scripts/ops.sh restart       # restart backend and frontend
 bash scripts/ops.sh backup        # create a snapshot now
+bash scripts/ops.sh notes status  # read-only Apple Notes MCP status check
 bash scripts/uninstall_launchd.sh # unload agents, data and logs are kept
 ```
 
@@ -163,13 +184,19 @@ restore, and troubleshooting runbook.
 
 ## Configuration
 
-Model settings live in `config.env` at the repository root:
+Model and integration settings live in `config.env` at the repository root:
 
 ```dotenv
 OLLAMA_CHAT_MODEL=qwen3:8b
 OLLAMA_EMBED_MODEL=nomic-embed-text
 OLLAMA_VISION_MODEL=qwen3-vl:8b
+NOTES_ENABLED=true
+NOTES_SYNC_INTERVAL_MINUTES=15
 ```
+
+Apple Notes test overrides use `SB_NOTES_ENABLED`,
+`SB_NOTES_MCP_COMMAND`, `SB_NOTES_SYNC_INTERVAL_MINUTES`, and
+`SB_NOTES_MCP_TIMEOUT_SECONDS`.
 
 Resolution order is: real environment variable > `config.env` > built-in
 default. The backend, evals, live smoke test, and `scripts/ops.sh` all read the
@@ -218,9 +245,9 @@ never touch your real projects or database.
 source .venv/bin/activate
 uv pip install -r requirements-dev.txt
 
-python -m pytest tests --ignore=tests/e2e -q   # 71 unit/API tests
+python -m pytest tests --ignore=tests/e2e -q   # 121 unit/API tests
 playwright install chromium
-python -m pytest tests/e2e -q                  # 21 browser E2E tests
+python -m pytest tests/e2e -q                  # 23 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark
 ```
 
@@ -229,6 +256,13 @@ approved DuckDuckGo query):
 
 ```bash
 python tests/e2e/live_smoke.py
+```
+
+Optional opt-in read-only Apple Notes audit (only after a verified backup; see
+[docs/OPERATIONS.md](docs/OPERATIONS.md)):
+
+```bash
+python tests/e2e/live_notes_audit.py --yes
 ```
 
 ## Privacy and security model
@@ -254,6 +288,15 @@ python tests/e2e/live_smoke.py
   private questions.
 - **Human approval for writes:** model-suggested file changes are pending
   proposals with a visible preview until you approve them.
+- **Apple Notes stays local:** the MCP server and AppleScript run on this Mac,
+  note text is mirrored only under `second-brain-data/` (and included in
+  rolling backups), locked notes are skipped and never read, and inline base64
+  images are stripped before mirroring. The Notes password is never requested
+  or stored.
+- **Approval-gated Apple Notes writes:** create/edit/delete proposals are
+  pending until approved, payload SHA-256 bound, single-use, and reject stale
+  edits, locked notes, notes with attachments, and delete targets already in a
+  trash folder. Delete only moves to `Recently Deleted` or `Second Brain Trash`.
 - **Prompt-injection awareness:** retrieved note content and public search
   results are treated as untrusted reference data in system prompts.
 
@@ -285,9 +328,11 @@ requirements-dev.txt  Test/dev dependencies
 
 ## Roadmap
 
-- Apple Notes integration via a local MCP server (read/search/summarise and
-  approval-gated create/edit/delete), planned as a future milestone.
-- Optional OCR/PDF attachment indexing.
+- Optional OCR/PDF attachment indexing (deferred for Apple Notes; v1 indexes
+  note text, checklists, and tables and blocks full-body edits on notes with
+  attachments).
+- Optional observability dashboard (OpenTelemetry + local LGTM stack), agreed
+  but deferred.
 
 ## License
 

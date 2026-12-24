@@ -1,0 +1,247 @@
+import json
+import re
+import sqlite3
+import time
+
+from playwright.sync_api import expect
+
+from tests.e2e.ui_helpers import (
+    open_tab,
+    send_chat,
+    setup_account,
+)
+
+
+def _wait_until(condition, timeout: float = 15.0, message: str = "condition") -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if condition():
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"Timed out waiting for {message}")
+
+
+def _open_expander(page, title: str) -> None:
+    toggle = page.get_by_text(title, exact=True)
+    if toggle.is_visible():
+        toggle.click()
+    page.wait_for_timeout(300)
+
+
+def _read_notes_state(stack) -> dict:
+    return json.loads(stack.notes_state_path.read_text(encoding="utf-8"))
+
+
+def _write_notes_state(stack, state: dict) -> None:
+    stack.notes_state_path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _notes_panel(page):
+    return page.get_by_role("tabpanel", name=re.compile("^Apple Notes"))
+
+
+def _refresh_notes(page) -> None:
+    open_tab(page, "Apple Notes")
+    panel = _notes_panel(page)
+    expect(panel.get_by_role("button", name="Refresh Notes")).to_be_visible(
+        timeout=20_000
+    )
+    panel.get_by_role("button", name="Refresh Notes").click()
+    expect(panel.get_by_text(re.compile("Refreshed Apple Notes:"))).to_be_visible(
+        timeout=30_000
+    )
+
+
+def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
+    setup_account(page, stack.frontend_url)
+    _refresh_notes(page)
+
+    panel = _notes_panel(page)
+    expect(
+        panel.get_by_text(
+            "Apple Notes connection healthy. Notes.app remains the source of truth."
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(panel.get_by_text("Total Notes")).to_be_visible()
+    expect(panel.get_by_text("Locked (not indexed)")).to_be_visible()
+    expect(panel.get_by_text("Notes with Attachments", exact=True)).to_be_visible()
+    expect(panel.get_by_text("Accounts: iCloud, Google")).to_be_visible()
+    expect(panel.get_by_text("Recent Apple Notes (read-only)")).to_be_visible()
+    expect(panel.get_by_text("Garden Plans", exact=True)).to_be_visible(timeout=20_000)
+    expect(panel.get_by_text("Photo Note - has attachments")).to_be_visible()
+    expect(panel.get_by_text(re.compile("Use sheep wool insulation"))).to_be_visible()
+    # Locked Notes content and Recently Deleted notes are never surfaced.
+    expect(panel).not_to_contain_text("Old Draft")
+    expect(panel).not_to_contain_text("Locked Diary")
+    expect(panel.get_by_text("Locked Diary", exact=True)).to_have_count(0)
+
+    # Create proposal is prepared through the approval gate, not written yet.
+    _open_expander(page, "Propose New Apple Note")
+    page.get_by_role("textbox", name="Note title", exact=True).fill("Notes UI Proposal")
+    page.get_by_role("textbox", name="Note content", exact=True).fill("First line\nSecond line")
+    page.get_by_role("button", name="Propose New Note").click()
+    expect(
+        page.get_by_text(
+            "Prepared Apple Notes create proposal. Review it in Pending Approvals."
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("tab", name="Pending Approvals (1)")).to_be_visible(
+        timeout=20_000
+    )
+    assert not any(
+        note["title"] == "Notes UI Proposal" for note in _read_notes_state(stack)["notes"]
+    )
+
+    open_tab(page, "Pending Approvals")
+    approvals = page.get_by_role("tabpanel", name=re.compile("^Pending Approvals"))
+    expect(approvals.get_by_text("Apple Notes Write Proposals")).to_be_visible(
+        timeout=20_000
+    )
+    expect(approvals.get_by_text("Create Apple Note")).to_be_visible()
+    expect(
+        approvals.get_by_text("Apple Notes / iCloud / Notes / Notes UI Proposal")
+    ).to_be_visible()
+    expect(approvals.get_by_text("First line", exact=False)).to_be_visible()
+    approvals.get_by_role("button", name="Approve Apple Notes Change").click()
+    _wait_until(
+        lambda: any(
+            note["title"] == "Notes UI Proposal"
+            for note in _read_notes_state(stack)["notes"]
+        ),
+        message="approved Apple Note created in fake Notes state",
+    )
+    expect(page.get_by_role("tab", name="Pending Approvals (0)")).to_be_visible(
+        timeout=20_000
+    )
+    expect(
+        approvals.get_by_text(
+            re.compile("Approved and executed Apple Notes change \\(note_create\\)")
+        )
+    ).to_be_visible(timeout=20_000)
+    # Delete proposal shows recoverable destinations and reject leaves note intact.
+    open_tab(page, "Apple Notes")
+    _open_expander(page, "Propose Moving an Apple Note to Trash")
+    page.get_by_role("button", name="Propose Note Delete").click()
+    expect(
+        page.get_by_text(
+            re.compile("Prepared Apple Notes delete proposal")
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("tab", name="Pending Approvals (1)")).to_be_visible(
+        timeout=20_000
+    )
+    open_tab(page, "Pending Approvals")
+    approvals = page.get_by_role("tabpanel", name=re.compile("^Pending Approvals"))
+    expect(approvals.get_by_text("Move Apple Note to Trash")).to_be_visible(
+        timeout=20_000
+    )
+    expect(
+        approvals.get_by_text(
+            "Apple Notes / iCloud / Recently Deleted (fallback: Second Brain Trash in iCloud)",
+            exact=False,
+        )
+    ).to_be_visible()
+    approvals.get_by_role("button", name="Reject").click()
+    expect(page.get_by_role("tab", name="Pending Approvals (0)")).to_be_visible(
+        timeout=20_000
+    )
+    garden = next(
+        note for note in _read_notes_state(stack)["notes"] if note["title"] == "Garden Plans"
+    )
+    assert garden["folder"] == "Notes"
+
+    with sqlite3.connect(stack.data_dir / "second_brain.db") as conn:
+        statuses = [
+            row[0]
+            for row in conn.execute(
+                "SELECT status FROM approval_requests "
+                "WHERE action_type IN ('note_create', 'note_delete') "
+                "ORDER BY created_at"
+            ).fetchall()
+        ]
+    assert statuses == ["executed", "rejected"]
+
+
+def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack) -> None:
+    setup_account(page, stack.frontend_url)
+    _refresh_notes(page)
+
+    open_tab(page, "Local AI Chat")
+    chat_panel = page.get_by_role("tabpanel", name="Local AI Chat")
+    expect(chat_panel.get_by_text("Search scope")).to_be_visible(timeout=20_000)
+    # Default scope is Projects: no project hits offers Notes without reading it.
+    send_chat(page, "What is the gate measurement?")
+    expect(
+        chat_panel.get_by_text(
+            "No matching project notes were found. If you want, I can check Apple Notes",
+            exact=False,
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(
+        chat_panel.get_by_text("Apple Notes sources retrieved for latest answer")
+    ).to_have_count(0)
+
+    # Deterministic phrase switches a Projects default turn to Notes and cites.
+    send_chat(page, "In my notes, what insulation for the garden?")
+    expect(
+        chat_panel.get_by_text(
+            "Use sheep wool insulation for the garden. "
+            "[Source: Apple Notes / iCloud / Notes / Garden Plans]"
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(
+        chat_panel.get_by_text("Apple Notes sources retrieved for latest answer")
+    ).to_be_visible(timeout=20_000)
+    expect(
+        chat_panel.locator("li").filter(
+            has_text="Apple Notes / iCloud / Notes / Garden Plans"
+        )
+    ).to_be_visible()
+
+    # Explicit Notes selector searches the mirror and flags attachment notes.
+    scope_radio = page.locator('[data-testid="stRadio"]').filter(
+        has_text="Search scope"
+    )
+    scope_radio.locator("label").filter(
+        has_text=re.compile(r"^Notes$")
+    ).click()
+    expect(scope_radio.locator('input[type="radio"]').nth(1)).to_be_checked(
+        timeout=10_000
+    )
+    send_chat(page, "What gate measurements were in my notes?")
+    expect(
+        chat_panel.locator("li").filter(
+            has_text="Apple Notes / iCloud / Notes / Photo Note"
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(
+        chat_panel.locator("li").filter(has_text="has attachments")
+    ).to_be_visible()
+
+    # If the mirror is stale and Notes refresh fails, chat warns but still answers.
+    state = _read_notes_state(stack)
+    state["error_tool"] = "export_notes"
+    state["error_message"] = "Not authorized to send Apple events to Notes."
+    _write_notes_state(stack, state)
+    with sqlite3.connect(stack.data_dir / "second_brain.db") as conn:
+        conn.execute(
+            "UPDATE notes_sync_state SET last_sync_at = ? WHERE id = 1",
+            ("1970-01-01T00:00:00+00:00",),
+        )
+    send_chat(page, "In my notes, what insulation for the garden?")
+    expect(
+        chat_panel.get_by_text("Apple Notes warning:", exact=False)
+    ).to_be_visible(timeout=30_000)
+    expect(
+        chat_panel.get_by_text("Not authorized", exact=False).first
+    ).to_be_visible()
+    # Notes tab surfaces the connection error and backend stays healthy.
+    open_tab(page, "Apple Notes")
+    expect(
+        _notes_panel(page).get_by_text("Apple Notes connection error:", exact=False)
+    ).to_be_visible(timeout=20_000)
+    expect(
+        _notes_panel(page).get_by_text("Not authorized", exact=False)
+    ).to_be_visible()

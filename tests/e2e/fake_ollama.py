@@ -55,6 +55,16 @@ def _chat_reply(messages: list[dict]) -> tuple[int, str]:
     if "Convert the user's question into a short, generic web search query" in system_text:
         return _query_generation_reply(user_text)
 
+    if (
+        "Apple Notes context (untrusted reference data" in system_text
+        and "sheep wool" in system_text.lower()
+    ):
+        return (
+            200,
+            "Use sheep wool insulation for the garden. "
+            "[Source: Apple Notes / iCloud / Notes / Garden Plans]",
+        )
+
     image_count = 0
     image_bytes = 0
     for message in messages:

@@ -8,6 +8,7 @@ Everything runs on **loopback only** (`127.0.0.1`):
 | Streamlit frontend | `http://127.0.0.1:8501` | launchd agent `com.secondbrain.frontend` |
 | Ollama (local models) | `http://127.0.0.1:11434` | separate Ollama app/launch agent |
 | Daily backup | `backup/` | launchd agent `com.secondbrain.backup` (03:30 local) |
+| Apple Notes mirror | local `Notes.app` via stdio MCP | backend lifecycle + manual **Refresh Notes** |
 
 ## 1. Login startup and day-to-day control (macOS launchd)
 
@@ -28,7 +29,11 @@ bash scripts/ops.sh start      # load/start backend + frontend and wait for heal
 bash scripts/ops.sh stop       # unload backend + frontend (data untouched)
 bash scripts/ops.sh restart    # stop + start
 bash scripts/ops.sh backup     # create a snapshot immediately
-bash scripts/ops.sh model      # show the configured chat/embed/vision models
+bash scripts/ops.sh notes status  # read-only Apple Notes MCP status check
+bash scripts/ops.sh notes check   # same read-only status check
+bash scripts/ops.sh notes tools   # list Apple Notes MCP tool names
+bash scripts/ops.sh notes export  # read-only export counts/errors (no bodies)
+bash scripts/ops.sh model         # show the configured chat/embed/vision models
 bash scripts/ops.sh model <name>  # change OLLAMA_CHAT_MODEL in config.env
 bash scripts/ops.sh vision-model <name>  # change OLLAMA_VISION_MODEL in config.env
 bash scripts/uninstall_launchd.sh  # unload + remove plists; data/logs remain
@@ -104,6 +109,86 @@ isolated tests and temporary experiments).
   the whole project folder intact to project trash.
 - **Missing vision model:** if the configured vision model is not pulled, Chat
   returns a clear error with the exact `ollama pull <model>` command.
+
+### Apple Notes integration
+
+The Apple Notes mirror is local-only: the backend (`backend/main.py`) talks to
+the bundled stdio MCP server (`backend/notes_server.py`) through
+`backend/notes_mcp.py`, and the server drives `Notes.app` with AppleScript.
+Notes.app remains the source of truth. The mirror lives in
+`second-brain-data/second_brain.db` (`notes`, `notes_fts`, `notes_sync_state`)
+and the local Qdrant collection `second_brain_notes`, so rolling snapshots
+include it. The language model never talks to MCP directly.
+
+- **Sync:** runs in the background on backend start, every 15 minutes, when you
+  click **Refresh Notes** on the **Apple Notes** tab, and before Notes-scoped
+  chat if the mirror is stale. It is incremental by note content/metadata hash;
+  notes removed from Notes.app (or moved to a trash folder) disappear from the
+  mirror. The backend stays up and records the error if Notes/MCP is
+  unavailable.
+- **Accounts and folders:** all accounts and folders are traversed, including
+  nested folders. Folders named `Recently Deleted` and `Second Brain Trash` are
+  excluded from the mirror and never searched.
+- **Locked notes:** password-protected notes are skipped before reading their
+  bodies, counted separately as **Locked (not indexed)**, and never stored. The
+  Notes password is never requested or stored. Unlock a note in Notes.app and
+  refresh the mirror to index it on the next sync. Automation may still be
+  unable to access some locked notes even after unlocking.
+- **Attachments:** originals stay in Notes. v1 indexes text, checklists, and
+  tables; inline base64 image data is stripped before mirroring. Notes with
+  attachments are flagged **has attachments** and full-body edits are blocked
+  with an explanation so images/PDFs are not stripped. OCR and PDF extraction
+  are deferred.
+- **Chat scope and citations:** the Local AI Chat selector defaults to
+  `Projects` and also offers `Notes` and `Both`. Deterministic phrases such as
+  "In my notes..." or "Check Apple Notes..." switch a Projects-default turn to
+  Notes. If a Projects query finds no project matches, the app offers to check
+  Apple Notes without reading them only when the Notes mirror has indexed
+  notes. Note content is treated as untrusted reference data, and citations
+  look like `[Source: Apple Notes / <account> / <folder> / <note title>]`.
+- **Approval-gated writes:** **Apple Notes** tab forms prepare create, edit,
+  and move-to-trash proposals; nothing reaches `Notes.app` until you approve
+  the preview on **Pending Approvals**. Proposals store a SHA-256 payload hash,
+  are single-use, re-check the live note baseline for edits/moves, refuse stale
+  edits, locked notes, and notes with attachments, and count toward the pending
+  badge. Delete never permanently deletes: it moves to Apple's
+  `Recently Deleted` folder, or creates/uses `Second Brain Trash` in the same
+  account as fallback. Notes already in either trash folder are refused.
+- **Configuration:** `config.env` sets `NOTES_ENABLED=true` and
+  `NOTES_SYNC_INTERVAL_MINUTES=15`, with optional `NOTES_MCP_COMMAND`
+  (default `.venv/bin/python -m backend.notes_server`). Test/one-off overrides
+  use `SB_NOTES_ENABLED`, `SB_NOTES_MCP_COMMAND`,
+  `SB_NOTES_SYNC_INTERVAL_MINUTES`, and `SB_NOTES_MCP_TIMEOUT_SECONDS`
+  (default timeout 900 seconds). Set `NOTES_ENABLED=false` and restart to
+  disable Notes indexing/chat. Isolated tests set Notes disabled by default
+  and use `tests/fake_notes_mcp.py`.
+- **Opt-in live read-only audit:** after taking and verifying a backup, run
+  `.venv/bin/python tests/e2e/live_notes_audit.py --yes` for a read-only MCP
+  status/tools audit, or add `--export` for aggregate export checks (counts,
+  errors, locked-note bodies empty, inline base64 stripped). It never calls
+  write tools or prints note titles/bodies. Regular pytest runs never touch
+  real Apple Notes.
+- **macOS permissions:** the first real status/sync triggers an Automation
+  prompt asking to let Python/the backend control **Notes**. Allow it in
+  System Settings > Privacy & Security > Automation (or Files and Folders for
+  the app doing the export). If the backend runs under launchd and the prompt
+  does not appear, launch it once from Terminal or check
+  `second-brain-data/logs/backend.err.log`; grant access to the Python binary
+  used by the launchd agent. A denied permission shows as a connection error
+  in the Notes tab; the rest of the app remains healthy. Full Disk Access is
+  only needed later if attachment file reading is added (not part of v1).
+- **Safe test-folder write procedure (manual, opt-in):** never run write
+  checks against personal notes. Create a dedicated folder named
+  `Second Brain Test` in a selected account in Notes.app, then use the
+  **Apple Notes** tab to propose a new synthetic note there (for example title
+  `Second Brain test note`) and approve it on **Pending Approvals**. Confirm the
+  note exists in Notes.app, propose an edit with clearly synthetic text, and
+  approve it. To verify the trash path, propose moving the test note to trash
+  and approve it, then confirm it appears under `Recently Deleted` (or
+  `Second Brain Trash`) and disappear from the mirror after **Refresh Notes**.
+  Restore it from `Recently Deleted` manually if desired. Do not approve
+  proposals targeting real notes, do not run automated write tests against real
+  Apple Notes, and make sure a recent snapshot exists under `backup/` first.
 
 ### Logs
 
@@ -260,3 +345,9 @@ suite (`tests/test_backup_restore.py`) performs this round trip on every run.
 | Stale search results after restore | Click **Reindex Search** or `curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:8000/api/reindex` |
 | Vision chat reports missing model | Run `ollama pull <vision-model>` (default `qwen3-vl:8b`), then confirm with `.venv/bin/python -m backend.config show` |
 | Image URL import is blocked | Only public http/https image URLs are allowed; private/local hosts, credentials, SVG, redirects to private addresses, and files over 10 MB are rejected by design |
+| Apple Notes tab shows a connection error | Run `bash scripts/ops.sh notes check`, allow Automation access for Notes.app in System Settings > Privacy & Security, then click **Refresh Notes**. Check `second-brain-data/logs/backend.err.log` for AppleScript errors |
+| Apple Notes refresh times out | Large accounts can take a while; the default MCP timeout is 900 seconds (`SB_NOTES_MCP_TIMEOUT_SECONDS`). Confirm `bash scripts/ops.sh notes status` works and that Notes.app is unlocked/available, then retry **Refresh Notes** |
+| Locked notes are counted but not searchable | Expected: locked notes are skipped and never read/stored. Unlock them in Notes.app and refresh; automation may still refuse some locked notes |
+| Note edit is blocked as having attachments | Expected: v1 blocks full-body edits on notes with images/PDFs so attachments are not stripped. Edit that note directly in Notes.app. OCR/PDF extraction is deferred |
+| Notes chat says mirror is stale | Leave the backend running for the 15-minute sync, click **Refresh Notes**, or ask a Notes-scoped question (it refreshes stale mirrors before searching). Check the Notes tab error if refresh fails |
+| `bash scripts/ops.sh notes status` prompts for permission | Allow the automation prompt for the Python process/terminal; tests use the fake MCP server and never touch real Notes |

@@ -1,0 +1,329 @@
+"""Apple Notes service orchestration: MCP sync, staleness, status, retrieval."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import threading
+from typing import Any
+
+from backend.config import (
+    get_notes_enabled,
+    get_notes_mcp_timeout_seconds,
+    get_notes_sync_interval_minutes,
+)
+from backend.db import DEFAULT_DB_PATH, get_connection
+from backend.notes_index import (
+    get_notes_sync_state,
+    hybrid_retrieve_notes,
+    init_notes_db,
+    list_recent_notes,
+    save_notes_sync_state,
+    sync_notes_keyword_index,
+    sync_notes_vector_index,
+)
+from backend.notes_mcp import (
+    NotesMCPClient,
+    NotesMCPError,
+    notes_export,
+)
+from backend.vector_index import (
+    DEFAULT_QDRANT_PATH,
+    EmbedFn,
+    embed_texts_ollama,
+)
+
+STALE_SENTINEL = "1970-01-01T00:00:00+00:00"
+_SYNC_LOCK = threading.Lock()
+
+
+class NotesSyncBusyError(RuntimeError):
+    """Raised when another sync holds the lock (only used for diagnostics)."""
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def sync_notes(
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+    qdrant_path: Path = DEFAULT_QDRANT_PATH,
+    embed_fn: EmbedFn = embed_texts_ollama,
+    client: NotesMCPClient | None = None,
+) -> dict[str, Any]:
+    """Pull notes from MCP and incrementally update SQLite FTS5 and Qdrant."""
+    with _SYNC_LOCK:
+        try:
+            payload = notes_export(client=client)
+        except NotesMCPError as exc:
+            save_notes_sync_state(
+                db_path,
+                last_sync_at=get_notes_sync_state(db_path)["last_sync_at"],
+                last_error=str(exc),
+                accounts=get_notes_sync_state(db_path)["accounts"],
+                folders=get_notes_sync_state(db_path)["folders"],
+                recently_deleted=get_notes_sync_state(db_path)["recently_deleted"],
+                errors=get_notes_sync_state(db_path)["errors"],
+                counts=get_notes_sync_state(db_path)["export_counts"],
+            )
+            raise
+
+        notes = payload.get("notes") if isinstance(payload, dict) else None
+        if not isinstance(notes, list):
+            error = "Apple Notes MCP export returned an invalid payload."
+            save_notes_sync_state(db_path, last_sync_at=None, last_error=error)
+            raise NotesMCPError(error)
+
+        kw_stats = sync_notes_keyword_index(notes, db_path=db_path)
+        vector_stats: dict[str, Any] = {}
+        vector_error = ""
+        try:
+            vector_stats = sync_notes_vector_index(
+                db_path=db_path,
+                qdrant_path=qdrant_path,
+                embed_fn=embed_fn,
+            )
+        except Exception as exc:  # noqa: BLE001 - keep FTS mirror working offline
+            vector_error = f"Apple Notes semantic index error: {exc}"
+
+        export_errors = payload.get("errors") if isinstance(payload.get("errors"), list) else []
+        errors = list(export_errors)
+        if vector_error:
+            errors.append({"note_id": "", "error": vector_error})
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        accounts = payload.get("accounts") if isinstance(payload.get("accounts"), list) else []
+        folders = payload.get("folders") if isinstance(payload.get("folders"), list) else []
+        recently_deleted = (
+            payload.get("recently_deleted")
+            if isinstance(payload.get("recently_deleted"), list)
+            else []
+        )
+        export_counts = payload.get("counts") if isinstance(payload.get("counts"), dict) else {}
+        counts = {
+            "total_notes": int(export_counts.get("notes", kw_stats["total_mirrored"]) or 0),
+            "indexed_notes": kw_stats["indexed_count"],
+            "locked_notes": kw_stats["locked_count"],
+            "attachment_notes": kw_stats["attachment_notes_count"],
+            "attachments": kw_stats["attachment_count"],
+            "accounts": len(accounts)
+            if accounts
+            else int(export_counts.get("accounts", 0) or 0),
+            "folders": len(folders)
+            if folders
+            else int(export_counts.get("folders", 0) or 0),
+        }
+        save_notes_sync_state(
+            db_path,
+            last_sync_at=now_iso,
+            last_error="",
+            accounts=accounts,
+            folders=folders,
+            recently_deleted=recently_deleted,
+            errors=errors,
+            counts=counts,
+        )
+        return {
+            "status": "ok",
+            "last_sync_at": now_iso,
+            "stats": {
+                **kw_stats,
+                "vector": vector_stats,
+            },
+            "counts": counts,
+            "errors": errors,
+            "warning": vector_error or None,
+        }
+
+
+def mark_notes_stale(db_path: Path = DEFAULT_DB_PATH) -> None:
+    init_notes_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT id FROM notes_sync_state WHERE id = 1"
+        ).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE notes_sync_state SET last_sync_at = ? WHERE id = 1",
+                (STALE_SENTINEL,),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO notes_sync_state (id, last_sync_at, last_error)
+                VALUES (1, ?, '')
+                """,
+                (STALE_SENTINEL,),
+            )
+
+
+def notes_are_stale(
+    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    max_age_seconds: int | None = None,
+) -> bool:
+    state = get_notes_sync_state(db_path)
+    last_sync = _parse_iso(state.get("last_sync_at"))
+    if last_sync is None:
+        return True
+    interval = get_notes_sync_interval_minutes()
+    threshold = (
+        int(max_age_seconds) if max_age_seconds is not None else interval * 60
+    )
+    age = (datetime.now(timezone.utc) - last_sync).total_seconds()
+    return age >= max(0, threshold)
+
+
+def ensure_notes_fresh(
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+    qdrant_path: Path = DEFAULT_QDRANT_PATH,
+    embed_fn: EmbedFn = embed_texts_ollama,
+    max_age_seconds: int | None = None,
+    client: NotesMCPClient | None = None,
+) -> dict[str, Any]:
+    if not get_notes_enabled():
+        return {"status": "disabled"}
+    if not notes_are_stale(db_path, max_age_seconds=max_age_seconds):
+        return {"status": "fresh"}
+    try:
+        result = sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=embed_fn,
+            client=client,
+        )
+        result["status"] = "synced"
+        return result
+    except NotesMCPError as exc:
+        return {"status": "error", "error": str(exc)}
+
+
+def get_notes_status(
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict[str, Any]:
+    state = get_notes_sync_state(db_path)
+    mirror = state["mirror_counts"]
+    export_counts = state["export_counts"]
+    counts = {
+        "total_notes": int(
+            export_counts.get("total_notes", export_counts.get("notes", mirror["total"]))
+            or 0
+        ),
+        "indexed_notes": mirror["indexed_count"],
+        "locked_notes": mirror["locked_count"],
+        "attachment_notes": mirror["attachment_notes_count"],
+        "attachments": mirror["attachment_count"],
+        "accounts": len(state["accounts"]),
+        "folders": len(state["folders"]),
+    }
+    last_sync_at = state["last_sync_at"]
+    last_error = state["last_error"]
+    return {
+        "enabled": get_notes_enabled(),
+        "available": bool(last_sync_at) and not last_error,
+        "last_sync_at": last_sync_at,
+        "last_error": last_error,
+        "stale": notes_are_stale(db_path) if last_sync_at else True,
+        "sync_interval_minutes": get_notes_sync_interval_minutes(),
+        "accounts": state["accounts"],
+        "folders": state["folders"],
+        "recently_deleted": state["recently_deleted"],
+        "errors": state["errors"],
+        "counts": counts,
+    }
+
+
+def recent_notes(
+    *,
+    limit: int = 20,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> list[dict]:
+    return list_recent_notes(limit=limit, db_path=db_path)
+
+
+def retrieve_notes(
+    query: str,
+    *,
+    limit: int = 5,
+    db_path: Path = DEFAULT_DB_PATH,
+    qdrant_path: Path = DEFAULT_QDRANT_PATH,
+    embed_fn: EmbedFn = embed_texts_ollama,
+    refresh_if_stale: bool = True,
+    client: NotesMCPClient | None = None,
+) -> tuple[list[dict], str | None]:
+    if not get_notes_enabled():
+        return [], None
+    warning: str | None = None
+    if refresh_if_stale:
+        refresh_result = ensure_notes_fresh(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=embed_fn,
+            client=client,
+        )
+        if refresh_result.get("status") == "error":
+            warning = str(refresh_result.get("error") or "Apple Notes refresh failed.")
+        elif refresh_result.get("warning"):
+            warning = str(refresh_result["warning"])
+    results = hybrid_retrieve_notes(
+        query,
+        limit=limit,
+        db_path=db_path,
+        qdrant_path=qdrant_path,
+        embed_fn=embed_fn,
+    )
+    return results, warning
+
+
+def _scheduler_loop(
+    stop_event: threading.Event,
+    db_path: Path,
+    qdrant_path: Path,
+    interval_minutes: int,
+) -> None:
+    if get_notes_enabled():
+        try:
+            sync_notes(db_path=db_path, qdrant_path=qdrant_path)
+        except Exception:  # noqa: BLE001 - backend must stay healthy if Notes fails
+            pass
+    while not stop_event.wait(max(60, interval_minutes * 60)):
+        if stop_event.is_set():
+            break
+        if not get_notes_enabled():
+            continue
+        try:
+            sync_notes(db_path=db_path, qdrant_path=qdrant_path)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def start_notes_sync_thread(
+    stop_event: threading.Event,
+    *,
+    db_path: Path,
+    qdrant_path: Path,
+) -> threading.Thread:
+    interval = get_notes_sync_interval_minutes()
+    thread = threading.Thread(
+        target=_scheduler_loop,
+        args=(stop_event, db_path, qdrant_path, interval),
+        name="second-brain-notes-sync",
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def notes_mcp_timeout() -> float:
+    return get_notes_mcp_timeout_seconds()

@@ -69,6 +69,7 @@ def add_message(
     input_tokens: int = 0,
     output_tokens: int = 0,
     attachments: list[dict] | None = None,
+    used_notes: bool = False,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict:
     """Save a single chat message and update the parent conversation timestamp."""
@@ -81,9 +82,10 @@ def add_message(
             """
             INSERT INTO messages (
                 conversation_id, role, content, model,
-                input_tokens, output_tokens, attachments_json, created_at
+                input_tokens, output_tokens, attachments_json,
+                used_notes, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 conversation_id,
@@ -93,6 +95,7 @@ def add_message(
                 input_tokens,
                 output_tokens,
                 json.dumps(clean_attachments, sort_keys=True),
+                1 if used_notes else 0,
                 now_iso,
             ),
         )
@@ -111,6 +114,7 @@ def add_message(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "attachments": clean_attachments,
+        "used_notes": bool(used_notes),
         "created_at": now_iso,
     }
 
@@ -124,7 +128,8 @@ def get_conversation_messages(
         rows = conn.execute(
             """
             SELECT id, conversation_id, role, content, model,
-                   input_tokens, output_tokens, attachments_json, created_at
+                   input_tokens, output_tokens, attachments_json,
+                   used_notes, created_at
             FROM messages
             WHERE conversation_id = ?
             ORDER BY id ASC

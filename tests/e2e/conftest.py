@@ -1,4 +1,5 @@
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -11,9 +12,100 @@ from types import SimpleNamespace
 import pytest
 from playwright.sync_api import sync_playwright
 
+from tests.fake_notes_mcp import (
+    make_folder,
+    make_note,
+    make_state,
+    write_state,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 E2E_DIR = Path(__file__).resolve().parent
 ARTIFACTS_DIR = E2E_DIR / "artifacts"
+
+
+def _seed_fake_notes_state(state_path: Path) -> None:
+    accounts = [
+        {"name": "iCloud", "id": "acct-icloud"},
+        {"name": "Google", "id": "acct-google"},
+    ]
+    folders = [
+        make_folder("iCloud", "Notes", folder_id="folder-notes", account_id="acct-icloud"),
+        make_folder(
+            "iCloud",
+            "Recently Deleted",
+            folder_id="folder-deleted",
+            account_id="acct-icloud",
+        ),
+        make_folder("Google", "Work", folder_id="folder-work", account_id="acct-google"),
+    ]
+    notes = [
+        make_note(
+            "iCloud",
+            "Notes",
+            "Garden Plans",
+            note_id="x-coredata://fake/ICNote/garden-plans",
+            body_html=(
+                "<h1>Garden Plans</h1>"
+                "<p>Use sheep wool insulation on the south wall.</p>"
+                "<ul><li class='checked'>Order sheathing</li></ul>"
+            ),
+            plaintext="Garden Plans\nUse sheep wool insulation on the south wall.",
+            modified="2026-12-23T10:00:00Z",
+            account_id="acct-icloud",
+            folder_id="folder-notes",
+        ),
+        make_note(
+            "iCloud",
+            "Notes",
+            "Locked Diary",
+            note_id="x-coredata://fake/ICNote/locked-diary",
+            password_protected=True,
+            modified="2026-12-22T10:00:00Z",
+            account_id="acct-icloud",
+            folder_id="folder-notes",
+        ),
+        make_note(
+            "iCloud",
+            "Notes",
+            "Photo Note",
+            note_id="x-coredata://fake/ICNote/photo-note",
+            body_html=(
+                "<h1>Photo Note</h1><div>Oak gate measurement 900mm</div>"
+                '<img src="data:image/png;base64,AAAA">'
+            ),
+            plaintext="Photo Note\nOak gate measurement 900mm",
+            attachments=[{"name": "gate.png", "id": "att-1"}],
+            has_attachments=True,
+            attachment_count=1,
+            modified="2026-12-21T10:00:00Z",
+            account_id="acct-icloud",
+            folder_id="folder-notes",
+        ),
+        make_note(
+            "Google",
+            "Work",
+            "Supplier List",
+            note_id="x-coredata://fake/ICNote/supplier-list",
+            body_html="<h1>Supplier List</h1><div>Oak timber merchant Coventry.</div>",
+            plaintext="Supplier List\nOak timber merchant Coventry.",
+            modified="2026-12-20T10:00:00Z",
+            account_id="acct-google",
+            folder_id="folder-work",
+        ),
+        make_note(
+            "iCloud",
+            "Recently Deleted",
+            "Old Draft",
+            note_id="x-coredata://fake/ICNote/old-draft",
+            body_html="<div>old deleted content</div>",
+            plaintext="old deleted content",
+            modified="2026-12-19T10:00:00Z",
+            account_id="acct-icloud",
+            folder_id="folder-deleted",
+        ),
+    ]
+    write_state(state_path, make_state(accounts=accounts, folders=folders, notes=notes))
 
 
 def _free_port() -> int:
@@ -102,6 +194,16 @@ def stack(tmp_path, fake_ollama):
     data_dir = tmp_path / "data"
     backup_dir = tmp_path / "backup"
     data_dir.mkdir()
+    notes_state_path = tmp_path / "notes_state.json"
+    _seed_fake_notes_state(notes_state_path)
+    notes_command = shlex.join(
+        [
+            sys.executable,
+            str(ROOT / "tests" / "fake_notes_mcp.py"),
+            "--state",
+            str(notes_state_path),
+        ]
+    )
 
     backend_log = tmp_path / "backend.log"
     frontend_log = tmp_path / "frontend.log"
@@ -120,6 +222,9 @@ def stack(tmp_path, fake_ollama):
             "OLLAMA_BASE_URL": fake_ollama,
             "OLLAMA_CHAT_MODEL": "e2e-test-model",
             "OLLAMA_VISION_MODEL": "e2e-vision-model",
+            "SB_NOTES_ENABLED": "1",
+            "SB_NOTES_MCP_COMMAND": notes_command,
+            "SB_NOTES_SYNC_INTERVAL_MINUTES": "15",
             "PYTHONUNBUFFERED": "1",
         }
     )
@@ -203,6 +308,7 @@ def stack(tmp_path, fake_ollama):
             api_base=f"http://127.0.0.1:{backend_port}",
             data_dir=data_dir,
             backup_dir=backup_dir,
+            notes_state_path=notes_state_path,
             backend_log=backend_log,
             frontend_log=frontend_log,
             backend=backend,

@@ -277,6 +277,10 @@ def select_file(page: Page, pattern: str) -> None:
     expect(page.locator('textarea[aria-label="File content"]:visible')).to_be_visible(
         timeout=20_000
     )
+    # Let the Streamlit rerun replace the previous editor DOM fully so strict
+    # locators do not see the old and new textareas at the same time.
+    _wait_for_streamlit_idle(page)
+    page.wait_for_timeout(250)
 
 
 def save_current_file(page: Page, content: str) -> None:

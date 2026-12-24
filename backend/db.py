@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS messages (
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     attachments_json TEXT NOT NULL DEFAULT '[]',
+    used_notes INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
@@ -73,4 +74,9 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             conn.execute(
                 "ALTER TABLE messages "
                 "ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "used_notes" not in columns:
+            conn.execute(
+                "ALTER TABLE messages "
+                "ADD COLUMN used_notes INTEGER NOT NULL DEFAULT 0"
             )

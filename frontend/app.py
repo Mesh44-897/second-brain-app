@@ -134,7 +134,7 @@ def response_error_detail(resp: httpx2.Response, fallback: str) -> str:
             return stripped
     return fallback
 
-TAB_IDS = ("files", "dump", "chat", "approvals", "trash", "backups")
+TAB_IDS = ("files", "dump", "chat", "approvals", "notes", "trash", "backups")
 
 WORKSPACE_TAB_CSS = """
 .st-key-workspace_tabs [role="tablist"] {
@@ -177,14 +177,26 @@ WORKSPACE_TAB_SCROLL_SCRIPT = """
     }
     window.scrollTo(0, 0);
   };
-  document.addEventListener("click", (event) => {
+  let resetUntil = 0;
+  // Reset again whenever the Streamlit rerun swaps in the new tab panel DOM;
+  // otherwise the browser can clamp the old scroll offset to the new panel's
+  // maximum scroll instead of starting at the top.
+  new MutationObserver(() => {
+    if (performance.now() < resetUntil) requestAnimationFrame(resetScroll);
+  }).observe(document.body, {childList: true, subtree: true});
+  document.addEventListener("pointerdown", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    const tab = target.closest('[data-testid="stTabs"] [role="tab"]');
-    if (!tab || tab.getAttribute("aria-selected") === "true") return;
+    const tab = target.closest('[role="tab"]');
+    if (
+      !tab ||
+      !tab.closest(".st-key-workspace_tabs") ||
+      tab.getAttribute("aria-selected") === "true"
+    ) {
+      return;
+    }
+    resetUntil = performance.now() + 1500;
     requestAnimationFrame(resetScroll);
-    window.setTimeout(resetScroll, 150);
-    window.setTimeout(resetScroll, 450);
   }, true);
   window.__sbWorkspaceTabScroll = true;
 })();
@@ -197,6 +209,7 @@ def workspace_tab_labels(total_pending: int) -> list[str]:
         "Brain Dump",
         "Local AI Chat",
         f"Pending Approvals ({total_pending})",
+        "Apple Notes",
         "Recoverable Trash",
         "Backups",
     ]
@@ -211,6 +224,10 @@ for key, default in (
     ("active_conversation_id", None),
     ("recent_trash", []),
     ("last_sources", []),
+    ("last_note_sources", []),
+    ("last_notes_warning", None),
+    ("notes_notice", None),
+    ("approvals_notice", None),
     ("last_research_output", None),
     ("active_tab", "files"),
     ("pending_tab", None),
@@ -294,6 +311,10 @@ with st.sidebar:
         st.session_state.username = None
         st.session_state.active_conversation_id = None
         st.session_state.last_sources = []
+        st.session_state.last_note_sources = []
+        st.session_state.last_notes_warning = None
+        st.session_state.notes_notice = None
+        st.session_state.approvals_notice = None
         st.session_state.last_research_output = None
         st.session_state.chat_notice = None
         st.session_state.project_notice = None
@@ -429,6 +450,8 @@ with st.sidebar:
     if st.button("+ New Conversation"):
         st.session_state.active_conversation_id = None
         st.session_state.last_sources = []
+        st.session_state.last_note_sources = []
+        st.session_state.last_notes_warning = None
         st.rerun()
 
     conv_resp = api_get("/api/conversations")
@@ -448,6 +471,8 @@ with st.sidebar:
         if picked_id != st.session_state.active_conversation_id:
             st.session_state.active_conversation_id = picked_id
             st.session_state.last_sources = []
+            st.session_state.last_note_sources = []
+            st.session_state.last_notes_warning = None
             st.rerun()
 
 # --- 3. MAIN WORKSPACE TABS ---
@@ -461,7 +486,13 @@ research_resp = api_get("/api/research/pending")
 pending_research = (
     research_resp.json().get("requests", []) if research_resp.status_code == 200 else []
 )
-total_pending = len(pending_files) + len(pending_research)
+note_proposals_resp = api_get("/api/notes/proposals")
+pending_note_proposals = (
+    note_proposals_resp.json().get("proposals", [])
+    if note_proposals_resp.status_code == 200
+    else []
+)
+total_pending = len(pending_files) + len(pending_research) + len(pending_note_proposals)
 
 pending_css = PENDING_APPROVALS_TAB_CSS if total_pending else ""
 st.markdown(
@@ -499,7 +530,15 @@ for tab_id, tab in zip(TAB_IDS, workspace_tabs):
     if tab.open:
         st.session_state.active_tab = tab_id
         break
-tab_files, tab_dump, tab_chat, tab_approvals, tab_trash, tab_backups = workspace_tabs
+(
+    tab_files,
+    tab_dump,
+    tab_chat,
+    tab_approvals,
+    tab_notes,
+    tab_trash,
+    tab_backups,
+) = workspace_tabs
 
 project_attachments: list[dict] = []
 with tab_files:
@@ -897,9 +936,24 @@ with tab_chat:
         "Attach saved project images below to ask the local Ollama vision model "
         "about them. Results stay local."
     )
+    scope_choice = st.radio(
+        "Search scope",
+        ["Projects", "Notes", "Both"],
+        horizontal=True,
+        key="chat_scope",
+        help=(
+            "Projects searches only your Markdown projects. Notes searches the "
+            "local Apple Notes mirror. Both searches both. Phrases like "
+            "'In my notes...' switch a Projects turn to Notes."
+        ),
+    )
+    chat_scope_value = str(scope_choice).lower()
     chat_notice = st.session_state.pop("chat_notice", None)
     if chat_notice:
         st.success(chat_notice)
+    notes_warning = st.session_state.pop("last_notes_warning", None)
+    if notes_warning:
+        st.warning(f"Apple Notes warning: {notes_warning}")
 
     excluded_ids: list[str] = []
     if len(projects) > 1:
@@ -963,6 +1017,16 @@ with tab_chat:
                 st.write(
                     f"- `projects/{src['project_rel_path']}/{src['file_rel_path']}` "
                     f"(matched by **{modes}**, RRF `{src['rrf_score']}`)"
+                )
+    if st.session_state.last_note_sources:
+        with st.expander("Apple Notes sources retrieved for latest answer", expanded=True):
+            for src in st.session_state.last_note_sources:
+                modes = "+".join(src["matched_by"])
+                attachment_note = " - has attachments" if src.get("has_attachments") else ""
+                st.write(
+                    f"- Apple Notes / {src['account']} / {src['folder']} / "
+                    f"{src['title']} (matched by **{modes}**, RRF `{src['rrf_score']}`"
+                    f"{attachment_note})"
                 )
 
     attachment_options = {
@@ -1057,12 +1121,15 @@ with tab_chat:
                 "project_rel_path": active_rel,
                 "excluded_project_ids": excluded_ids,
                 "attachment_paths": attachment_paths,
+                "scope": chat_scope_value,
             },
         )
         if res.status_code == 200:
             data = res.json()
             st.session_state.active_conversation_id = data["conversation_id"]
             st.session_state.last_sources = data.get("sources", [])
+            st.session_state.last_note_sources = data.get("note_sources", [])
+            st.session_state.last_notes_warning = data.get("notes_warning")
             st.session_state.chat_attach_nonce += 1
             st.rerun()
         else:
@@ -1167,6 +1234,315 @@ with tab_approvals:
                 api_post(f"/api/proposals/{item['id']}/decide", {"approve": False})
                 st.info("Proposal rejected.")
                 st.rerun()
+
+    st.divider()
+    st.subheader("Apple Notes Write Proposals")
+    approvals_notice = st.session_state.pop("approvals_notice", None)
+    if approvals_notice:
+        st.success(approvals_notice)
+    if not pending_note_proposals:
+        st.caption("No pending Apple Notes write proposals.")
+    for item in pending_note_proposals:
+        action_label = {
+            "create": "Create Apple Note",
+            "update": "Edit Apple Note",
+            "delete": "Move Apple Note to Trash",
+        }.get(item.get("action"), "Apple Notes Write")
+        with st.container(border=True):
+            st.markdown(f"**Action:** {action_label}")
+            st.markdown(f"**Target:** `{item['target_display']}`")
+            if item.get("action") in ("create", "update"):
+                st.caption(f"Title: {item.get('title') or item.get('original_title') or ''}")
+                st.code(item.get("content", ""), language="text")
+            if item.get("action") == "update":
+                st.caption(
+                    "Approval verifies the live note still matches the prepared "
+                    "baseline and has no attachments before replacing its body."
+                )
+            if item.get("action") == "delete":
+                st.warning(
+                    "Delete approval moves the note to Apple's Recently Deleted "
+                    "or Second Brain Trash. It never permanently deletes the note."
+                )
+                st.caption(
+                    f"Destination: {item.get('destination_preview') or 'Recently Deleted'}"
+                )
+            col_a, col_r = st.columns(2)
+            if col_a.button(
+                "Approve Apple Notes Change",
+                key=f"note_app_{item['id']}",
+                type="primary",
+            ):
+                dec = api_post(
+                    f"/api/notes/proposals/{item['id']}/decide",
+                    {"approve": True},
+                )
+                if dec.status_code == 200:
+                    outcome = dec.json()
+                    notice = (
+                        f"Approved and executed Apple Notes change "
+                        f"({outcome.get('action_type')})."
+                    )
+                    st.session_state.notes_notice = notice
+                    st.session_state.approvals_notice = notice
+                    st.rerun()
+                else:
+                    st.error(response_error_detail(dec, "Apple Notes approval failed."))
+            if col_r.button("Reject", key=f"note_rej_{item['id']}"):
+                rej = api_post(
+                    f"/api/notes/proposals/{item['id']}/decide",
+                    {"approve": False},
+                )
+                if rej.status_code == 200:
+                    st.session_state.approvals_notice = (
+                        "Apple Notes proposal rejected."
+                    )
+                    st.rerun()
+                else:
+                    st.error(
+                        response_error_detail(rej, "Could not reject note proposal.")
+                    )
+
+with tab_notes:
+    st.subheader("Apple Notes")
+    notes_notice = st.session_state.pop("notes_notice", None)
+    if notes_notice:
+        st.success(notes_notice)
+
+    status_resp = api_get("/api/notes/status")
+    if status_resp.status_code != 200:
+        st.error(
+            response_error_detail(status_resp, "Could not load Apple Notes status.")
+        )
+        notes_status = {}
+    else:
+        notes_status = status_resp.json()
+
+    if notes_status and not notes_status.get("enabled"):
+        st.info(
+            "Apple Notes integration is disabled in config.env "
+            "(set NOTES_ENABLED=true to enable it)."
+        )
+    elif notes_status:
+        counts = notes_status.get("counts", {})
+        if notes_status.get("last_error"):
+            st.error(f"Apple Notes connection error: {notes_status['last_error']}")
+        elif notes_status.get("last_sync_at"):
+            st.success("Apple Notes connection healthy. Notes.app remains the source of truth.")
+        else:
+            st.info("Apple Notes has not synced yet. Click Refresh Notes to index local notes.")
+
+        metric_cols = st.columns(5)
+        metric_cols[0].metric("Total Notes", counts.get("total_notes", 0))
+        metric_cols[1].metric("Indexed", counts.get("indexed_notes", 0))
+        metric_cols[2].metric("Locked (not indexed)", counts.get("locked_notes", 0))
+        metric_cols[3].metric("Notes with Attachments", counts.get("attachment_notes", 0))
+        metric_cols[4].metric("Accounts", counts.get("accounts", 0))
+        last_sync = notes_status.get("last_sync_at") or "never"
+        st.caption(
+            f"Last sync: {last_sync} | Auto-sync every "
+            f"{notes_status.get('sync_interval_minutes', 15)} minute(s) | "
+            f"Folders: {counts.get('folders', 0)} | "
+            f"Locked notes are skipped and never stored."
+        )
+        if notes_status.get("last_sync_at") and notes_status.get("stale"):
+            st.caption("Mirror is stale; it refreshes before Notes-scoped chat or on Refresh Notes.")
+
+        if st.button("Refresh Notes", key="refresh_notes", type="primary"):
+            with st.spinner("Syncing Apple Notes into local mirror..."):
+                refresh_resp = api_post("/api/notes/refresh", {})
+            if refresh_resp.status_code == 200:
+                refresh_data = refresh_resp.json()
+                if refresh_data.get("status") == "disabled":
+                    st.warning("Apple Notes integration is disabled.")
+                else:
+                    stats = refresh_data.get("stats", {})
+                    refreshed_counts = refresh_data.get("counts", counts)
+                    st.session_state.notes_notice = (
+                        f"Refreshed Apple Notes: "
+                        f"{refreshed_counts.get('indexed_notes', 0)} mirrored, "
+                        f"{stats.get('indexed_notes', 0)} updated, "
+                        f"{stats.get('removed_notes', 0)} removed, "
+                        f"{stats.get('locked_count', 0)} locked skipped."
+                    )
+                    st.rerun()
+            else:
+                st.error(response_error_detail(refresh_resp, "Apple Notes refresh failed."))
+
+        accounts = notes_status.get("accounts", [])
+        folders = notes_status.get("folders", [])
+        if accounts:
+            st.markdown(
+                "**Accounts:** "
+                + ", ".join(str(acct.get("name", "")) for acct in accounts)
+            )
+        if folders:
+            with st.expander(f"Folders ({len(folders)})", expanded=False):
+                for folder in folders:
+                    st.write(
+                        f"- {folder.get('account', '')} / {folder.get('name', '')} "
+                        f"({folder.get('note_count', 0)} notes)"
+                    )
+        errors = notes_status.get("errors") or []
+        if errors:
+            with st.expander(f"Sync errors ({len(errors)})", expanded=False):
+                for err in errors:
+                    st.write(f"- {err.get('error', str(err))}")
+
+        st.divider()
+        st.markdown("### Recent Apple Notes (read-only)")
+        recent_resp = api_get("/api/notes/recent", params={"limit": 20})
+        recent_items = (
+            recent_resp.json().get("notes", []) if recent_resp.status_code == 200 else []
+        )
+        if recent_resp.status_code != 200:
+            st.warning(
+                response_error_detail(recent_resp, "Could not load recent Apple Notes.")
+            )
+        elif not recent_items:
+            st.caption("No Apple Notes indexed yet. Use Refresh Notes after syncing.")
+        else:
+            for note in recent_items:
+                with st.container(border=True):
+                    flags = " - has attachments" if note.get("has_attachments") else ""
+                    st.markdown(f"**{note.get('title') or '(untitled)'}**{flags}")
+                    st.caption(
+                        f"{note.get('account', '')} / {note.get('folder', '')} | "
+                        f"modified {note.get('modified_at') or 'unknown'}"
+                    )
+                    if note.get("excerpt"):
+                        st.write(note["excerpt"])
+
+        st.divider()
+        st.markdown("### Prepare a Note Write (requires approval)")
+        st.caption(
+            "Nothing is written to Apple Notes until you approve it in the "
+            "Pending Approvals tab. Edits with attachments are blocked."
+        )
+        note_options = {
+            f"{note.get('title') or '(untitled)'} [{note.get('account', '')} / "
+            f"{note.get('folder', '')}]": note["id"]
+            for note in recent_items
+        }
+        folder_options = {
+            f"{folder.get('account', '')} / {folder.get('name', '')}": folder
+            for folder in folders
+        }
+
+        with st.expander("Propose New Apple Note", expanded=False):
+            if not folder_options:
+                st.caption("Refresh Apple Notes to load account folders first.")
+            else:
+                with st.form("note_create_proposal_form"):
+                    create_folder_label = st.selectbox(
+                        "Account / Folder",
+                        list(folder_options.keys()),
+                        key="note_create_folder",
+                    )
+                    create_title = st.text_input("Note title", key="note_create_title")
+                    create_content = st.text_area(
+                        "Note content",
+                        height=160,
+                        key="note_create_content",
+                    )
+                    create_submitted = st.form_submit_button("Propose New Note")
+                if create_submitted:
+                    picked_folder = folder_options[create_folder_label]
+                    prop_resp = api_post(
+                        "/api/notes/create-proposal",
+                        {
+                            "account": picked_folder.get("account", ""),
+                            "folder": picked_folder.get("name", ""),
+                            "folder_id": picked_folder.get("id", ""),
+                            "title": create_title,
+                            "content": create_content,
+                        },
+                    )
+                    if prop_resp.status_code == 200:
+                        st.session_state.notes_notice = (
+                            "Prepared Apple Notes create proposal. Review it in "
+                            "Pending Approvals."
+                        )
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(
+                                prop_resp, "Could not prepare note create proposal."
+                            )
+                        )
+
+        with st.expander("Propose Edit to an Apple Note", expanded=False):
+            if not note_options:
+                st.caption("Indexed Apple Notes will appear here after a sync.")
+            else:
+                with st.form("note_update_proposal_form"):
+                    update_note_label = st.selectbox(
+                        "Note to edit",
+                        list(note_options.keys()),
+                        key="note_update_note",
+                    )
+                    update_content = st.text_area(
+                        "Replacement note content (full body)",
+                        height=160,
+                        key="note_update_content",
+                    )
+                    st.caption(
+                        "Approval re-checks the live note, blocks notes with "
+                        "attachments, and refuses to overwrite newer edits."
+                    )
+                    update_submitted = st.form_submit_button("Propose Note Edit")
+                if update_submitted:
+                    picked_note_id = note_options[update_note_label]
+                    prop_resp = api_post(
+                        f"/api/notes/{quote(picked_note_id, safe='')}/update-proposal",
+                        {"content": update_content},
+                    )
+                    if prop_resp.status_code == 200:
+                        st.session_state.notes_notice = (
+                            "Prepared Apple Notes edit proposal. Review it in "
+                            "Pending Approvals."
+                        )
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(
+                                prop_resp, "Could not prepare note edit proposal."
+                            )
+                        )
+
+        with st.expander("Propose Moving an Apple Note to Trash", expanded=False):
+            if not note_options:
+                st.caption("Indexed Apple Notes will appear here after a sync.")
+            else:
+                with st.form("note_delete_proposal_form"):
+                    delete_note_label = st.selectbox(
+                        "Note to move to trash",
+                        list(note_options.keys()),
+                        key="note_delete_note",
+                    )
+                    st.caption(
+                        "Approval moves the note to Recently Deleted or Second "
+                        "Brain Trash. It never permanently deletes the note."
+                    )
+                    delete_submitted = st.form_submit_button("Propose Note Delete")
+                if delete_submitted:
+                    picked_note_id = note_options[delete_note_label]
+                    prop_resp = api_post(
+                        f"/api/notes/{quote(picked_note_id, safe='')}/delete-proposal",
+                        {},
+                    )
+                    if prop_resp.status_code == 200:
+                        st.session_state.notes_notice = (
+                            "Prepared Apple Notes delete proposal. Review destination "
+                            "in Pending Approvals."
+                        )
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(
+                                prop_resp, "Could not prepare note delete proposal."
+                            )
+                        )
 
 with tab_trash:
     st.subheader("Restore Trashed Files")
