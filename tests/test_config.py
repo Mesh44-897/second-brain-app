@@ -221,3 +221,52 @@ def test_eval_suite_uses_configured_model(monkeypatch) -> None:
     assert report["model"] == "configured-eval-model"
     assert len(seen_models) == 5
     assert set(seen_models) == {"configured-eval-model"}
+
+
+def test_notes_config_env_and_file_precedence(tmp_path: Path, monkeypatch) -> None:
+    config_path = tmp_path / "config.env"
+    config_path.write_text(
+        "NOTES_ENABLED=false\n"
+        "NOTES_SYNC_INTERVAL_MINUTES=30\n"
+        "NOTES_MCP_COMMAND=file-command\n"
+        "NOTES_MCP_TIMEOUT_SECONDS=120\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_FILE", config_path)
+    for name in (
+        "SB_NOTES_ENABLED",
+        "SB_NOTES_MCP_COMMAND",
+        "SB_NOTES_SYNC_INTERVAL_MINUTES",
+        "SB_NOTES_MCP_TIMEOUT_SECONDS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert config.get_notes_enabled() is False
+    assert config.get_notes_sync_interval_minutes() == 30
+    assert config.get_notes_mcp_command() == "file-command"
+    assert config.get_notes_mcp_timeout_seconds() == 120.0
+
+    monkeypatch.setenv("SB_NOTES_ENABLED", "yes")
+    monkeypatch.setenv("SB_NOTES_MCP_COMMAND", "env-command")
+    monkeypatch.setenv("SB_NOTES_SYNC_INTERVAL_MINUTES", "5")
+    monkeypatch.setenv("SB_NOTES_MCP_TIMEOUT_SECONDS", "45.5")
+    assert config.get_notes_enabled() is True
+    assert config.get_notes_mcp_command() == "env-command"
+    assert config.get_notes_sync_interval_minutes() == 5
+    assert config.get_notes_mcp_timeout_seconds() == 45.5
+
+    monkeypatch.setenv("SB_NOTES_ENABLED", "off")
+    monkeypatch.setenv("SB_NOTES_SYNC_INTERVAL_MINUTES", "-3")
+    monkeypatch.setenv("SB_NOTES_MCP_TIMEOUT_SECONDS", "not-a-number")
+    assert config.get_notes_enabled() is False
+    assert config.get_notes_sync_interval_minutes() == 1
+    assert config.get_notes_mcp_timeout_seconds() == 900.0
+
+    monkeypatch.delenv("SB_NOTES_MCP_COMMAND", raising=False)
+    monkeypatch.delenv("SB_NOTES_SYNC_INTERVAL_MINUTES", raising=False)
+    monkeypatch.delenv("SB_NOTES_MCP_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(config, "CONFIG_FILE", tmp_path / "missing.env")
+    default_command = config.get_notes_mcp_command()
+    assert "-m backend.notes_server" in default_command
+    assert config.get_notes_sync_interval_minutes() == 15
+    assert config.get_notes_mcp_timeout_seconds() == 900.0

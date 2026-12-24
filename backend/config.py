@@ -16,6 +16,7 @@ import argparse
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Mapping
 
 APP_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,8 @@ DEFAULT_OLLAMA_BASE_URL = f"http://{LOOPBACK_IP}:11434"
 DEFAULT_CHAT_MODEL = "qwen3:8b"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
 DEFAULT_VISION_MODEL = "qwen3-vl:8b"
+DEFAULT_NOTES_SYNC_INTERVAL_MINUTES = 15
+DEFAULT_NOTES_MCP_TIMEOUT_SECONDS = 900
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -108,6 +111,51 @@ def get_vision_model() -> str:
     return resolve_setting("OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL)
 
 
+def _get_with_env_override(env_name: str, config_name: str, default: str) -> str:
+    env_value = os.environ.get(env_name)
+    if env_value is not None and env_value.strip():
+        return env_value.strip()
+    return resolve_setting(config_name, default)
+
+
+def get_notes_enabled() -> bool:
+    value = _get_with_env_override("SB_NOTES_ENABLED", "NOTES_ENABLED", "true")
+    return value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def get_notes_mcp_command() -> str:
+    default_command = f"{sys.executable} -m backend.notes_server"
+    return _get_with_env_override(
+        "SB_NOTES_MCP_COMMAND",
+        "NOTES_MCP_COMMAND",
+        default_command,
+    )
+
+
+def get_notes_sync_interval_minutes() -> int:
+    raw = _get_with_env_override(
+        "SB_NOTES_SYNC_INTERVAL_MINUTES",
+        "NOTES_SYNC_INTERVAL_MINUTES",
+        str(DEFAULT_NOTES_SYNC_INTERVAL_MINUTES),
+    )
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_NOTES_SYNC_INTERVAL_MINUTES
+
+
+def get_notes_mcp_timeout_seconds() -> float:
+    raw = _get_with_env_override(
+        "SB_NOTES_MCP_TIMEOUT_SECONDS",
+        "NOTES_MCP_TIMEOUT_SECONDS",
+        str(DEFAULT_NOTES_MCP_TIMEOUT_SECONDS),
+    )
+    try:
+        return max(0.1, float(raw))
+    except (TypeError, ValueError):
+        return float(DEFAULT_NOTES_MCP_TIMEOUT_SECONDS)
+
+
 def update_config_file(
     key: str,
     value: str,
@@ -179,10 +227,16 @@ def main(argv: list[str] | None = None) -> int:
         vision_value, vision_source = resolve_setting_with_source(
             "OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL
         )
+        notes_command = get_notes_mcp_command()
+        notes_interval = get_notes_sync_interval_minutes()
+        notes_enabled = get_notes_enabled()
         print(f"Config file: {CONFIG_FILE}")
         print(f"Chat model:   {chat_value} ({chat_source})")
         print(f"Embed model:  {embed_value} ({embed_source})")
         print(f"Vision model: {vision_value} ({vision_source})")
+        print(f"Apple Notes:  {'enabled' if notes_enabled else 'disabled'}")
+        print(f"Notes MCP:    {notes_command}")
+        print(f"Notes sync:   every {notes_interval} minute(s)")
         return 0
     if args.command == "set-chat-model":
         try:

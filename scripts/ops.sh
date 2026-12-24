@@ -99,6 +99,19 @@ case "${1:-status}" in
     cd "$APP_DIR"
     "$APP_DIR/.venv/bin/python" -m backend.backups create
     ;;
+  notes)
+    cd "$APP_DIR"
+    notes_command="${2:-status}"
+    case "$notes_command" in
+      status|check|tools|export)
+        "$APP_DIR/.venv/bin/python" -m backend.notes_mcp "$notes_command"
+        ;;
+      *)
+        echo "Usage: bash scripts/ops.sh notes {status|check|tools|export}" >&2
+        exit 2
+        ;;
+    esac
+    ;;
   model|vision-model)
     cd "$APP_DIR"
     command_name="$1"
@@ -131,7 +144,7 @@ raise SystemExit(0 if want in names or f"{want}:latest" in names else 1)
     fi
     ;;
   *)
-    echo "Usage: bash scripts/ops.sh {start|stop|restart|status|backup|model [name]|vision-model [name]}" >&2
+    echo "Usage: bash scripts/ops.sh {start|stop|restart|status|backup|notes [status|check|tools|export]|model [name]|vision-model [name]}" >&2
     exit 2
     ;;
 esac

@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+from backend.notes_text import excerpt, html_to_text
+
+
+def test_html_to_text_preserves_headings_lists_checklists_and_tables() -> None:
+    html_body = (
+        "<style>.hidden {display:none}</style>"
+        "<script>evil()</script>"
+        "<h1>Garden Studio</h1>"
+        "<p>South wall needs&nbsp;insulation &amp; cladding.</p>"
+        "<h2>Materials</h2>"
+        "<ul>"
+        "<li>Sheep wool</li>"
+        '<li class="checked">Order sheathing</li>'
+        "<li><input type=\"checkbox\" checked>Buy screws</li>"
+        "<li><input type=\"checkbox\">Paint trim</li>"
+        "</ul>"
+        "<table><tr><th>Item</th><th>Qty</th></tr>"
+        "<tr><td>2x4</td><td>12</td></tr></table>"
+        '<img src="data:image/png;base64,AAAA" alt="photo">'
+        "<p>Final note</p>"
+    )
+
+    text = html_to_text(html_body)
+
+    assert "# Garden Studio" in text
+    assert "## Materials" in text
+    assert "- Sheep wool" in text
+    assert "[x] Order sheathing" in text
+    assert "[x] Buy screws" in text
+    assert "[ ] Paint trim" in text
+    assert "Item | Qty |" in text
+    assert "2x4 | 12 |" in text
+    assert "South wall needs insulation & cladding." in text
+    assert "Final note" in text
+    assert "hidden" not in text
+    assert "evil" not in text
+    assert "base64" not in text
+    assert "AAAA" not in text
+
+
+def test_html_to_text_handles_paragraph_breaks_br_and_empty_input() -> None:
+    assert html_to_text("") == ""
+    assert html_to_text("   ") == ""
+    text = html_to_text("<div>Line one<br>Line two</div><div>Line three</div>")
+    assert text.splitlines() == ["Line one", "Line two", "Line three"]
+    assert html_to_text("<p>Unicode \u2611 done \u2610 todo \u2705 finished</p>") == (
+        "Unicode [x] done [ ] todo [x] finished"
+    )
+
+
+def test_excerpt_collapses_whitespace_and_truncates() -> None:
+    assert excerpt("  hello\n\nworld  ") == "hello world"
+    long = "word " * 80
+    result = excerpt(long, max_chars=40)
+    assert len(result) <= 40
+    assert result.endswith("...")

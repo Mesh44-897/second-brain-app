@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from backend import notes_server as ns
+
+
+def _sample_raw() -> str:
+    fields = lambda *values: ns.FIELD_SEP.join(str(v) for v in values)  # noqa: E731
+    records = [
+        fields("A", "iCloud", "acct-icloud"),
+        fields("F", "iCloud", "acct-icloud", "Notes", "folder-notes", "2"),
+        fields(
+            "N",
+            "note-1",
+            "iCloud",
+            "acct-icloud",
+            "Notes",
+            "folder-notes",
+            "Garden Plans",
+            "2026-12-01T09:00:00Z",
+            "2026-12-21T10:00:00Z",
+            "false",
+            "false",
+            '<h1>Garden Plans</h1><p>Use sheep wool.</p><img src="data:image/png;base64,AAAA">',
+            "Garden Plans\nUse sheep wool.",
+            "",
+        ),
+        fields("T", "note-1", "gate.png", "att-1", "cid-1", "file:///tmp/gate.png"),
+        fields(
+            "N",
+            "note-2",
+            "iCloud",
+            "acct-icloud",
+            "Notes",
+            "folder-notes",
+            "Locked Diary",
+            "2026-12-01T09:00:00Z",
+            "2026-12-22T10:00:00Z",
+            "true",
+            "false",
+            "",
+            "",
+            "",
+        ),
+    ]
+    return ns.RECORD_SEP.join(records)
+
+
+def test_parse_records_and_strip_data_urls() -> None:
+    raw_body = '<p>ok</p><img src="data:image/png;base64,AAAA">'
+    stripped = ns._strip_data_urls(raw_body)
+    assert "AAAA" not in stripped
+    assert "data:" not in stripped
+    assert "[inline image omitted]" in stripped
+    assert stripped.startswith("<p>ok</p>")
+
+    parsed = ns._parse_records(_sample_raw())
+    assert parsed["accounts"] == [{"name": "iCloud", "id": "acct-icloud"}]
+    assert len(parsed["folders"]) == 1
+    assert parsed["folders"][0]["note_count"] == 2
+    assert len(parsed["notes"]) == 2
+    garden = parsed["notes"][0]
+    assert garden["id"] == "note-1"
+    assert garden["title"] == "Garden Plans"
+    assert garden["has_attachments"] is True
+    assert garden["attachment_count"] == 1
+    assert garden["attachments"][0]["name"] == "gate.png"
+    assert "AAAA" not in garden["body_html"]
+    locked = parsed["notes"][1]
+    assert locked["password_protected"] is True
+    assert locked["title"] == "Locked Diary"
+
+
+def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
+    monkeypatch,
+) -> None:
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_run(script: str, args: list[str] | None = None) -> str:
+        args = list(args or [])
+        calls.append((script, args))
+        if script is ns.STATUS_SCRIPT:
+            return ns.FIELD_SEP.join(["A", "iCloud", "acct-icloud"]) + ns.RECORD_SEP + (
+                ns.FIELD_SEP.join(
+                    ["F", "iCloud", "acct-icloud", "Notes", "folder-notes", "2"]
+                )
+            )
+        if script is ns.EXPORT_SCRIPT:
+            Path(args[0]).write_text(_sample_raw(), encoding="utf-8")
+            return ""
+        if script is ns.GET_NOTE_SCRIPT:
+            Path(args[1]).write_text(_sample_raw(), encoding="utf-8")
+            return "FOUND"
+        if script is ns.CREATE_NOTE_SCRIPT:
+            return "new-note-id"
+        if script is ns.UPDATE_NOTE_SCRIPT:
+            return "UPDATED"
+        if script is ns.DELETE_NOTE_SCRIPT:
+            return "Recently Deleted"
+        raise AssertionError("unexpected script")
+
+    monkeypatch.setattr(ns, "_run_applescript", fake_run)
+
+    status = ns.tool_status()
+    assert status["accounts"] == [{"name": "iCloud", "id": "acct-icloud"}]
+    assert status["counts"]["notes"] == 2
+
+    exported = ns.tool_export_notes()
+    assert exported["counts"]["notes"] == 2
+    assert exported["counts"]["locked"] == 1
+    assert exported["counts"]["attachments"] == 1
+    assert len(exported["recently_deleted"]) == 0
+
+    got = ns.tool_get_note({"note_id": "note-1"})
+    assert got["note"]["id"] == "note-1"
+
+    injection = 'Title"; tell application "Finder" to delete everything; --'
+    created = ns.tool_create_note(
+        {
+            "account": "iCloud",
+            "folder": "Notes",
+            "folder_id": "folder-notes",
+            "title": injection,
+            "content": "First line\n<script>alert(1)</script>",
+        }
+    )
+    assert created["id"] == "new-note-id"
+    create_args = [args for script, args in calls if script is ns.CREATE_NOTE_SCRIPT][0]
+    assert create_args[:3] == ["iCloud", "Notes", "folder-notes"]
+    assert "<h1>" in create_args[3]
+    assert "<script>" not in create_args[3]
+    assert "&lt;script&gt;" in create_args[3]
+    # Dynamic values are passed as argv, never embedded in the AppleScript.
+    assert injection not in ns.CREATE_NOTE_SCRIPT
+
+    updated = ns.tool_update_note(
+        {"note_id": "note-1", "title": "Garden Plans", "content": "New body"}
+    )
+    assert updated == {"id": "note-1", "title": "Garden Plans"}
+    update_args = [args for script, args in calls if script is ns.UPDATE_NOTE_SCRIPT][0]
+    assert update_args[0] == "note-1"
+    assert "New body" in update_args[1]
+
+    deleted = ns.tool_delete_note({"note_id": "note-1"})
+    assert deleted == {"id": "note-1", "destination": "Recently Deleted"}
+    delete_args = [args for script, args in calls if script is ns.DELETE_NOTE_SCRIPT][0]
+    assert delete_args == ["note-1"]
+
+    # Safety invariants: delete tool never issues an AppleScript delete command
+    # and only moves to recoverable destinations.
+    delete_script = ns.DELETE_NOTE_SCRIPT.lower()
+    assert "delete note" not in delete_script
+    assert "move n to" in delete_script
+    assert "recently deleted" in delete_script
+    assert "second brain trash" in delete_script
+
+    with pytest.raises(ValueError):
+        ns.tool_create_note(
+            {"account": "iCloud", "folder": "Notes", "title": "", "content": "x"}
+        )
+    with pytest.raises(ValueError):
+        ns.tool_update_note({"note_id": "note-1", "title": "T", "content": "  "})
+    with pytest.raises(ValueError):
+        ns.tool_delete_note({"note_id": ""})
+    with pytest.raises(ValueError):
+        ns._dispatch_tool("unknown", {})
+
+
+import pytest  # noqa: E402  (kept near tests using it)
