@@ -156,7 +156,8 @@ include it. The language model never talks to MCP directly.
   account as fallback. Notes already in either trash folder are refused.
 - **Configuration:** `config.env` sets `NOTES_ENABLED=true` and
   `NOTES_SYNC_INTERVAL_MINUTES=15`, with optional `NOTES_MCP_COMMAND`
-  (default `.venv/bin/python -m backend.notes_server`). Test/one-off overrides
+  (default uses the running Python interpreter, `python -m backend.notes_server`).
+  Test/one-off overrides
   use `SB_NOTES_ENABLED`, `SB_NOTES_MCP_COMMAND`,
   `SB_NOTES_SYNC_INTERVAL_MINUTES`, and `SB_NOTES_MCP_TIMEOUT_SECONDS`
   (default timeout 900 seconds). Set `NOTES_ENABLED=false` and restart to
