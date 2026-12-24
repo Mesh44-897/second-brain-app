@@ -245,7 +245,7 @@ never touch your real projects or database.
 source .venv/bin/activate
 uv pip install -r requirements-dev.txt
 
-python -m pytest tests --ignore=tests/e2e -q   # 121 unit/API tests
+python -m pytest tests --ignore=tests/e2e -q   # 124 unit/API tests
 playwright install chromium
 python -m pytest tests/e2e -q                  # 23 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark

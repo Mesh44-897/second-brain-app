@@ -73,6 +73,27 @@ def test_parse_records_and_strip_data_urls() -> None:
     assert locked["title"] == "Locked Diary"
 
 
+def test_parse_records_dedupes_duplicate_note_records() -> None:
+    parsed = ns._parse_records(_sample_raw() + ns.RECORD_SEP + _sample_raw())
+    assert [note["id"] for note in parsed["notes"]] == ["note-1", "note-2"]
+    assert parsed["folders"][0]["note_count"] == 2
+
+
+def test_read_scripts_avoid_notes_property_variable_collision() -> None:
+    # Declaring a local variable named plaintext/body shadows Notes terminology
+    # and makes AppleScript fail at runtime with "Can't set plaintext".
+    for script in (ns.EXPORT_SCRIPT, ns.GET_NOTE_SCRIPT):
+        assert "set plainValue" in script
+        assert "set plainText to" not in script
+        assert "set bodyValue" in script
+        assert "set bodyText to" not in script
+    # The notes password-protected property is only reliable through a
+    # whose-filter; direct access fails with AppleScript error -1700.
+    for script in (ns.EXPORT_SCRIPT, ns.GET_NOTE_SCRIPT):
+        assert "whose password protected is true" in script
+        assert "|password protected| of" not in script
+
+
 def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
     monkeypatch,
 ) -> None:
