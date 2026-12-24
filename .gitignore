@@ -33,6 +33,7 @@ models/
 # Personal development diary (kept local only)
 docs/PROGRESS.md
 docs/TODO.md
+docs/LEARNING_GUIDE.md
 
 # Browser E2E failure artifacts
 tests/e2e/artifacts/
