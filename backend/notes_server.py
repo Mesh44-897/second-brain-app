@@ -112,14 +112,12 @@ on cleanText(theValue)
     end try
 end cleanText
 
-on noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyText, plainText)
+on noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyValue, plainValue, isProtectedText, isSharedText)
     set noteId to my cleanText(id of props)
     set noteTitle to my cleanText(name of props)
     set createdText to my cleanText((creation date of props) as «class isot» as string)
     set modifiedText to my cleanText((modification date of props) as «class isot» as string)
-    set isProtected to my cleanText((|password protected| of props) as text)
-    set isShared to my cleanText((shared of props) as text)
-    return "N" & FS & noteId & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & noteTitle & FS & createdText & FS & modifiedText & FS & isProtected & FS & isShared & FS & bodyText & FS & plainText & FS & noteError & RS
+    return "N" & FS & noteId & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & noteTitle & FS & createdText & FS & modifiedText & FS & isProtectedText & FS & isSharedText & FS & bodyValue & FS & plainValue & FS & noteError & RS
 end noteRecord
 
 on attachmentRecords(noteId, atts)
@@ -152,82 +150,216 @@ end attachmentRecords
 
 
 EXPORT_SCRIPT = _applescript_header() + """
-on folderOutput(folderList, acctName, acctId, fileRef)
+property pSeenNoteIds : "|"
+property pLockedIds : "|"
+
+on bulkAttachmentRecords(noteRef, noteId)
+    set outText to ""
+    set attCount to 0
+    set attNames to {}
+    set attIds to {}
+    set attCids to {}
+    set attUrls to {}
     tell application "Notes"
-        repeat with f in folderList
-            set folderName to my cleanText(name of f)
-            set folderId to my cleanText(id of f)
-            set fNoteCount to 0
-            try
-                set fNoteCount to count of notes of f
-            end try
-            write ("F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & (fNoteCount as text) & RS) to fileRef as «class utf8»
-            set subFolders to folders of f
-            if (count of subFolders) > 0 then
-                my folderOutput(subFolders, acctName, acctId, fileRef)
-            end if
-            repeat with n in notes of f
-                set props to {}
-                try
-                    set props to properties of n
-                end try
-                set noteError to ""
-                set bodyText to ""
-                set plainText to ""
-                set isProtectedText to ""
-                set isProtected to false
-                try
-                    set isProtectedText to my cleanText((|password protected| of props) as text)
-                    set isProtected to (|password protected| of props as boolean)
-                on error errMsg number errNum
-                    set noteError to noteError & " property error " & errNum & ": " & errMsg
-                end try
-                if isProtected then
-                    -- Never read locked note bodies.
-                    set bodyText to ""
-                    set plainText to ""
-                else
-                    try
-                        set bodyText to my cleanText(body of props)
-                        set plainText to my cleanText(plaintext of props)
-                    on error errMsg number errNum
-                        set noteError to noteError & " read error " & errNum & ": " & errMsg
-                    end try
-                end if
-                set noteId to my cleanText(id of props)
-                set acctRec to my noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyText, plainText)
-                write acctRec to fileRef as «class utf8»
-                try
-                    set atts to attachments of n
-                    if (count of atts) > 0 then
-                        write (my attachmentRecords(noteId, atts)) to fileRef as «class utf8»
-                    end if
-                on error errMsg number errNum
-                    write ("E" & FS & noteId & FS & ("attachment list error " & errNum & ": " & errMsg) & RS) to fileRef as «class utf8»
-                end try
-            end repeat
-        end repeat
+        set atts to {}
+        try
+            set atts to attachments of noteRef
+        on error errMsg number errNum
+            return "E" & FS & noteId & FS & ("attachment list error " & errNum & ": " & errMsg) & RS
+        end try
+        set attCount to count of atts
+        if attCount is 0 then return ""
+        try
+            set attNames to name of every attachment of noteRef
+        end try
+        try
+            set attIds to id of every attachment of noteRef
+        end try
+        try
+            set attCids to content identifier of every attachment of noteRef
+        end try
+        try
+            set attUrls to URL of every attachment of noteRef
+        end try
     end tell
-end folderOutput
+    repeat with i from 1 to attCount
+        set attName to "unknown"
+        if (count of attNames) >= i then
+            set maybeName to my cleanText(item i of attNames)
+            if maybeName is not "" then set attName to maybeName
+        end if
+        set attId to ""
+        if (count of attIds) >= i then set attId to my cleanText(item i of attIds)
+        set attCid to ""
+        if (count of attCids) >= i then set attCid to my cleanText(item i of attCids)
+        set attUrl to ""
+        if (count of attUrls) >= i then set attUrl to my cleanText(item i of attUrls)
+        set outText to outText & "T" & FS & noteId & FS & attName & FS & attId & FS & attCid & FS & attUrl & RS
+    end repeat
+    return outText
+end bulkAttachmentRecords
+
+on processFolder(f, folderName, folderId, acctName, acctId, fileRef)
+    tell application "Notes"
+        set noteRefs to notes of f
+        set noteCount to count of noteRefs
+        if noteCount is 0 then
+            write ("F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & "0" & RS) to fileRef as «class utf8»
+            return
+        end if
+        -- Notes' password-protected property is reliably available only
+        -- through a whose-filter; direct property access fails -1700.
+        try
+            repeat with lockedNote in (notes of f whose password protected is true)
+                set lockedId to my cleanText(id of lockedNote)
+                if pLockedIds does not contain ("|" & lockedId & "|") then
+                    set pLockedIds to pLockedIds & lockedId & "|"
+                end if
+            end repeat
+        end try
+        -- Fetch list properties in bulk (one AppleEvent per property per
+        -- folder) instead of per note; per-note events made large libraries
+        -- exceed the MCP timeout.
+        set ids to {}
+        set names to {}
+        set cdates to {}
+        set mdates to {}
+        set shs to {}
+        set attLists to {}
+        set plains to {}
+        try
+            set ids to id of every note of f
+        end try
+        try
+            set names to name of every note of f
+        end try
+        try
+            set cdates to creation date of every note of f
+        end try
+        try
+            set mdates to modification date of every note of f
+        end try
+        try
+            set shs to shared of every note of f
+        end try
+        try
+            set attLists to attachments of every note of f
+        end try
+        try
+            set plains to plaintext of every note of f
+        end try
+        set writtenCount to 0
+        repeat with idx from 1 to noteCount
+            set noteId to my cleanText(item idx of ids)
+            if noteId is not "" then
+                set marker to "|" & noteId & "|"
+                if pSeenNoteIds does not contain marker then
+                    set pSeenNoteIds to pSeenNoteIds & marker
+                    set writtenCount to writtenCount + 1
+                    set noteError to ""
+                    set noteTitle to ""
+                    try
+                        if (count of names) >= idx then set noteTitle to my cleanText(item idx of names)
+                    end try
+                    if noteTitle is "" then
+                        try
+                            set noteTitle to my cleanText(name of (item idx of noteRefs))
+                        end try
+                    end if
+                    set createdText to ""
+                    try
+                        if (count of cdates) >= idx then
+                            set d to item idx of cdates
+                            set createdText to my cleanText((d as «class isot» as string))
+                        end if
+                    end try
+                    set modifiedText to ""
+                    try
+                        if (count of mdates) >= idx then
+                            set d to item idx of mdates
+                            set modifiedText to my cleanText((d as «class isot» as string))
+                        end if
+                    end try
+                    set isProtected to false
+                    set isProtectedText to "false"
+                    if pLockedIds contains ("|" & noteId & "|") then
+                        set isProtected to true
+                        set isProtectedText to "true"
+                    end if
+                    set isSharedText to "false"
+                    try
+                        if (count of shs) >= idx then
+                            if ((item idx of shs) as boolean) then set isSharedText to "true"
+                        end if
+                    end try
+                    set atts to {}
+                    try
+                        if (count of attLists) >= idx then
+                            set atts to item idx of attLists
+                        end if
+                    end try
+                    if class of atts is not list then set atts to {}
+                    set attCount to count of atts
+                    set bodyValue to ""
+                    set plainValue to ""
+                    if not isProtected then
+                        -- Avoid dragging inline base64 images over AppleScript
+                        -- events. Notes with attachments stay flagged and
+                        -- searchable through their plaintext; only small
+                        -- attachment-free notes need the full HTML body.
+                        if attCount is 0 then
+                            try
+                                set bodyValue to my cleanText(body of (item idx of noteRefs))
+                            on error errMsg number errNum
+                                set noteError to noteError & " body read error " & errNum & ": " & errMsg
+                            end try
+                        end if
+                        try
+                            if (count of plains) >= idx then
+                                set plainValue to my cleanText(item idx of plains)
+                            else
+                                set plainValue to my cleanText(plaintext of (item idx of noteRefs))
+                            end if
+                        on error errMsg number errNum
+                            set noteError to noteError & " plain read error " & errNum & ": " & errMsg
+                        end try
+                    end if
+                    write ("N" & FS & noteId & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & noteTitle & FS & createdText & FS & modifiedText & FS & isProtectedText & FS & isSharedText & FS & bodyValue & FS & plainValue & FS & noteError & RS) to fileRef as «class utf8»
+                    if attCount > 0 then
+                        try
+                            write (my bulkAttachmentRecords(item idx of noteRefs, noteId)) to fileRef as «class utf8»
+                        on error errMsg number errNum
+                            write ("E" & FS & noteId & FS & ("attachment metadata error " & errNum & ": " & errMsg) & RS) to fileRef as «class utf8»
+                        end try
+                    end if
+                end if
+            end if
+        end repeat
+        write ("F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & (writtenCount as text) & RS) to fileRef as «class utf8»
+    end tell
+end processFolder
 
 on run argv
     set outPath to item 1 of argv
     set fileRef to open for access (POSIX file outPath) with write permission
     set eof fileRef to 0
+    set pSeenNoteIds to "|"
+    set pLockedIds to "|"
     with timeout of 7200 seconds
         tell application "Notes"
-            set outText to ""
-            set acctList to {}
             repeat with acct in accounts
                 set acctName to my cleanText(name of acct)
                 set acctId to my cleanText(id of acct)
                 write ("A" & FS & acctName & FS & acctId & RS) to fileRef as «class utf8»
-                set end of acctList to {acctName, acctId}
             end repeat
             repeat with acct in accounts
                 set acctName to my cleanText(name of acct)
                 set acctId to my cleanText(id of acct)
-                my folderOutput(folders of acct, acctName, acctId, fileRef)
+                repeat with f in folders of acct
+                    set folderName to my cleanText(name of f)
+                    set folderId to my cleanText(id of f)
+                    my processFolder(f, folderName, folderId, acctName, acctId, fileRef)
+                end repeat
             end repeat
         end tell
     end timeout
@@ -236,28 +368,7 @@ on run argv
 end run
 """
 
-
 STATUS_SCRIPT = _applescript_header() + """
-on folderStatus(folderList, acctName, acctId)
-    set outText to ""
-    tell application "Notes"
-        repeat with f in folderList
-            set folderName to my cleanText(name of f)
-            set folderId to my cleanText(id of f)
-            set fNoteCount to 0
-            try
-                set fNoteCount to count of notes of f
-            end try
-            set outText to outText & "F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & (fNoteCount as text) & RS
-            set subFolders to folders of f
-            if (count of subFolders) > 0 then
-                set outText to outText & my folderStatus(subFolders, acctName, acctId)
-            end if
-        end repeat
-    end tell
-    return outText
-end folderStatus
-
 on run argv
     set outText to ""
     with timeout of 600 seconds
@@ -266,7 +377,19 @@ on run argv
                 set acctName to my cleanText(name of acct)
                 set acctId to my cleanText(id of acct)
                 set outText to outText & "A" & FS & acctName & FS & acctId & RS
-                set outText to outText & my folderStatus(folders of acct, acctName, acctId)
+            end repeat
+            repeat with acct in accounts
+                set acctName to my cleanText(name of acct)
+                set acctId to my cleanText(id of acct)
+                repeat with f in folders of acct
+                    set folderName to my cleanText(name of f)
+                    set folderId to my cleanText(id of f)
+                    set fNoteCount to 0
+                    try
+                        set fNoteCount to count of notes of f
+                    end try
+                    set outText to outText & "F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & (fNoteCount as text) & RS
+                end repeat
             end repeat
         end tell
     end timeout
@@ -274,13 +397,22 @@ on run argv
 end run
 """
 
-
 GET_NOTE_SCRIPT = _applescript_header() + """
-on searchFolders(folderList, acctName, acctId, targetId, fileRef, foundRef)
+property pLockedIds : "|"
+
+on searchFolders(folderList, acctName, acctId, targetId, fileRef)
     tell application "Notes"
         repeat with f in folderList
             set folderName to my cleanText(name of f)
             set folderId to my cleanText(id of f)
+            try
+                repeat with lockedNote in (notes of f whose password protected is true)
+                    set lockedId to my cleanText(id of lockedNote)
+                    if pLockedIds does not contain ("|" & lockedId & "|") then
+                        set pLockedIds to pLockedIds & lockedId & "|"
+                    end if
+                end repeat
+            end try
             repeat with n in notes of f
                 try
                     set nId to my cleanText(id of n)
@@ -290,37 +422,36 @@ on searchFolders(folderList, acctName, acctId, targetId, fileRef, foundRef)
                 if nId is targetId then
                     set props to properties of n
                     set noteError to ""
-                    set bodyText to ""
-                    set plainText to ""
+                    set bodyValue to ""
+                    set plainValue to ""
                     set isProtected to false
+                    set isProtectedText to "false"
+                    if pLockedIds contains ("|" & targetId & "|") then
+                        set isProtected to true
+                        set isProtectedText to "true"
+                    end if
+                    set isSharedText to "false"
                     try
-                        set isProtected to (|password protected| of props as boolean)
-                    on error errMsg number errNum
-                        set noteError to noteError & " property error " & errNum & ": " & errMsg
+                        if ((shared of n) as boolean) then set isSharedText to "true"
                     end try
                     if not isProtected then
                         try
-                            set bodyText to my cleanText(body of props)
-                            set plainText to my cleanText(plaintext of props)
+                            set bodyValue to my cleanText(body of props)
+                            set plainValue to my cleanText(plaintext of props)
                         on error errMsg number errNum
                             set noteError to noteError & " read error " & errNum & ": " & errMsg
                         end try
                     end if
-                    write (my noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyText, plainText)) to fileRef as «class utf8»
+                    write (my noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyValue, plainValue, isProtectedText, isSharedText)) to fileRef as «class utf8»
                     try
                         set atts to attachments of n
                         if (count of atts) > 0 then
                             write (my attachmentRecords(targetId, atts)) to fileRef as «class utf8»
                         end if
                     end try
-                    set contents of foundRef to true
                     return true
                 end if
             end repeat
-            set subFolders to folders of f
-            if (count of subFolders) > 0 then
-                if my searchFolders(subFolders, acctName, acctId, targetId, fileRef, foundRef) then return true
-            end if
         end repeat
     end tell
     return false
@@ -331,18 +462,22 @@ on run argv
     set outPath to item 2 of argv
     set fileRef to open for access (POSIX file outPath) with write permission
     set eof fileRef to 0
-    set foundRef to {false}
+    set pLockedIds to "|"
+    set wasFound to false
     with timeout of 1200 seconds
         tell application "Notes"
             repeat with acct in accounts
                 set acctName to my cleanText(name of acct)
                 set acctId to my cleanText(id of acct)
-                if my searchFolders(folders of acct, acctName, acctId, targetId, fileRef, foundRef) then exit repeat
+                if my searchFolders(folders of acct, acctName, acctId, targetId, fileRef) then
+                    set wasFound to true
+                    exit repeat
+                end if
             end repeat
         end tell
     end timeout
     close access fileRef
-    if item 1 of foundRef then return "FOUND"
+    if wasFound then return "FOUND"
     return "MISSING"
 end run
 """
@@ -600,6 +735,7 @@ def _parse_records(raw: str) -> dict[str, Any]:
     notes: list[dict[str, Any]] = []
     attachments_by_note: dict[str, list[dict[str, Any]]] = {}
     errors: list[dict[str, str]] = []
+    seen_note_ids: set[str] = set()
 
     for record in raw.split(RECORD_SEP):
         if not record:
@@ -626,6 +762,9 @@ def _parse_records(raw: str) -> dict[str, Any]:
             )
         elif kind == "N" and len(fields) >= 14:
             note_id = fields[1]
+            if not note_id or note_id in seen_note_ids:
+                continue
+            seen_note_ids.add(note_id)
             raw_body = fields[11]
             attachments = attachments_by_note.setdefault(note_id, [])
             body_has_attachment_markup = bool(
