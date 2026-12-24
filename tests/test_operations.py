@@ -81,7 +81,7 @@ def test_operations_scripts_are_executable_and_valid() -> None:
         assert label in ops_text
     assert "0.0.0.0" not in ops_text
     assert "127.0.0.1" in ops_text
-    for command in ("start", "stop", "restart", "status", "backup", "model"):
+    for command in ("start", "stop", "restart", "status", "backup", "model", "vision-model"):
         assert command in ops_text
     assert "backend.config" in ops_text
     assert (ROOT / "config.env").is_file()

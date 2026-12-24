@@ -1,3 +1,4 @@
+import json
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,20 +68,22 @@ def add_message(
     model: str | None = None,
     input_tokens: int = 0,
     output_tokens: int = 0,
+    attachments: list[dict] | None = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict:
     """Save a single chat message and update the parent conversation timestamp."""
     init_db(db_path)
     now_iso = datetime.now(timezone.utc).isoformat()
+    clean_attachments = list(attachments or [])
 
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
             INSERT INTO messages (
                 conversation_id, role, content, model,
-                input_tokens, output_tokens, created_at
+                input_tokens, output_tokens, attachments_json, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 conversation_id,
@@ -89,6 +92,7 @@ def add_message(
                 model,
                 input_tokens,
                 output_tokens,
+                json.dumps(clean_attachments, sort_keys=True),
                 now_iso,
             ),
         )
@@ -106,6 +110,7 @@ def add_message(
         "model": model,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "attachments": clean_attachments,
         "created_at": now_iso,
     }
 
@@ -119,7 +124,7 @@ def get_conversation_messages(
         rows = conn.execute(
             """
             SELECT id, conversation_id, role, content, model,
-                   input_tokens, output_tokens, created_at
+                   input_tokens, output_tokens, attachments_json, created_at
             FROM messages
             WHERE conversation_id = ?
             ORDER BY id ASC
@@ -127,4 +132,14 @@ def get_conversation_messages(
             (conversation_id,),
         ).fetchall()
 
-    return [dict(row) for row in rows]
+    messages: list[dict] = []
+    for row in rows:
+        item = dict(row)
+        raw_attachments = item.pop("attachments_json", "[]")
+        try:
+            parsed = json.loads(raw_attachments or "[]")
+        except (TypeError, json.JSONDecodeError):
+            parsed = []
+        item["attachments"] = parsed if isinstance(parsed, list) else []
+        messages.append(item)
+    return messages

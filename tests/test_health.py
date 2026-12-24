@@ -4,7 +4,7 @@ import httpx2
 from fastapi.testclient import TestClient
 
 from backend.auth import create_session_token, revoke_session_token
-from backend.config import get_chat_model
+from backend.config import get_chat_model, get_vision_model
 from backend.main import app
 
 client = TestClient(app)
@@ -16,7 +16,11 @@ def _auth_headers() -> tuple[str, dict[str, str]]:
 def test_health():
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "model": get_chat_model()}
+    assert response.json() == {
+        "status": "ok",
+        "model": get_chat_model(),
+        "vision_model": get_vision_model(),
+    }
 
 def test_chat_requires_authentication():
     response = client.post("/chat", json={"message": "Hello"})

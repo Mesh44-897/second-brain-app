@@ -6,3 +6,4 @@ httpx2==2.18.1
 qdrant-client==1.20.1
 ddgs==9.16.1
 streamlit==1.68.0
+Pillow==13.0.0

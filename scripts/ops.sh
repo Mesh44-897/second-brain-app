@@ -99,15 +99,23 @@ case "${1:-status}" in
     cd "$APP_DIR"
     "$APP_DIR/.venv/bin/python" -m backend.backups create
     ;;
-  model)
+  model|vision-model)
     cd "$APP_DIR"
+    command_name="$1"
+    if [ "$command_name" = "vision-model" ]; then
+      config_command="set-vision-model"
+      env_name="OLLAMA_VISION_MODEL"
+    else
+      config_command="set-chat-model"
+      env_name="OLLAMA_CHAT_MODEL"
+    fi
     if [ -z "${2:-}" ] || [ "${2:-}" = "show" ]; then
       "$APP_DIR/.venv/bin/python" -m backend.config show
     elif [ "${2:-}" = "--help" ] || [ "${2:-}" = "-h" ]; then
-      echo "Usage: bash scripts/ops.sh model [name]"
+      echo "Usage: bash scripts/ops.sh {model|vision-model} [name]"
     else
       new_model="$2"
-      "$APP_DIR/.venv/bin/python" -m backend.config set-chat-model "$new_model"
+      "$APP_DIR/.venv/bin/python" -m backend.config "$config_command" "$new_model"
       if ! curl -fsS --max-time 2 "http://127.0.0.1:11434/api/tags" 2>/dev/null | "$APP_DIR/.venv/bin/python" -c '
 import json, sys
 want = sys.argv[1]
@@ -119,11 +127,11 @@ raise SystemExit(0 if want in names or f"{want}:latest" in names else 1)
 ' "$new_model"; then
         echo "Warning: Ollama does not have '$new_model' yet. Pull it with: ollama pull $new_model" >&2
       fi
-      echo "Apply the change with: bash scripts/ops.sh restart"
+      echo "Apply $env_name with: bash scripts/ops.sh restart"
     fi
     ;;
   *)
-    echo "Usage: bash scripts/ops.sh {start|stop|restart|status|backup|model [name]}" >&2
+    echo "Usage: bash scripts/ops.sh {start|stop|restart|status|backup|model [name]|vision-model [name]}" >&2
     exit 2
     ;;
 esac

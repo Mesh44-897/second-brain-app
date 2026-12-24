@@ -1,4 +1,4 @@
-# Second Brain — Operations, Backups & Recovery Runbook
+# Second Brain - Operations, Backups & Recovery Runbook
 
 Everything runs on **loopback only** (`127.0.0.1`):
 
@@ -28,8 +28,9 @@ bash scripts/ops.sh start      # load/start backend + frontend and wait for heal
 bash scripts/ops.sh stop       # unload backend + frontend (data untouched)
 bash scripts/ops.sh restart    # stop + start
 bash scripts/ops.sh backup     # create a snapshot immediately
-bash scripts/ops.sh model      # show the configured chat/embed models
+bash scripts/ops.sh model      # show the configured chat/embed/vision models
 bash scripts/ops.sh model <name>  # change OLLAMA_CHAT_MODEL in config.env
+bash scripts/ops.sh vision-model <name>  # change OLLAMA_VISION_MODEL in config.env
 bash scripts/uninstall_launchd.sh  # unload + remove plists; data/logs remain
 ```
 
@@ -43,18 +44,21 @@ frontend as `ok`. To stop everything including Ollama, quit Ollama separately.
 ```dotenv
 OLLAMA_CHAT_MODEL=qwen3:8b
 OLLAMA_EMBED_MODEL=nomic-embed-text
+OLLAMA_VISION_MODEL=qwen3-vl:8b
 ```
 
 The backend, evals, live smoke test, and `scripts/ops.sh status` all read this
-file. The launchd agents need **no reinstall** after editing it — the backend
+file. The launchd agents need **no reinstall** after editing it - the backend
 reads `config.env` at startup, so a restart is enough.
 
 ```bash
 ollama pull qwen3:14b                  # 1. download the model you want
 bash scripts/ops.sh model qwen3:14b    # 2. update config.env (warns if not pulled)
+ollama pull qwen3-vl:8b                # vision model for attached images
+bash scripts/ops.sh vision-model qwen3-vl:8b
 bash scripts/ops.sh restart            # 3. restart backend/frontend
-bash scripts/ops.sh status             # 4. confirm configured chat model
-curl -fsS http://127.0.0.1:8000/health # -> {"status":"ok","model":"qwen3:14b"}
+bash scripts/ops.sh status             # 4. confirm configured models
+curl -fsS http://127.0.0.1:8000/health # -> {"status":"ok","model":"qwen3:14b","vision_model":"qwen3-vl:8b"}
 ```
 
 You can also edit `config.env` by hand, or run
@@ -62,8 +66,12 @@ You can also edit `config.env` by hand, or run
 `OLLAMA_CHAT_MODEL` environment variable overrides `config.env` (used by
 isolated tests and temporary experiments).
 
-- **Chat model changes do not require reindexing.**
+- **Chat and vision model changes do not require reindexing.**
 - Changing `OLLAMA_EMBED_MODEL` does: run **Reindex Search** afterwards.
+- The vision model is used only for chat turns that attach images; ordinary
+  text chat still uses `OLLAMA_CHAT_MODEL`.
+- You can also set it explicitly with
+  `.venv/bin/python -m backend.config set-vision-model <name>`.
 - Benchmark candidates before switching:
   ```bash
   .venv/bin/python tests/evals/run_evals.py --model qwen3:14b
@@ -71,6 +79,31 @@ isolated tests and temporary experiments).
   ```
 - The app may need a one-time model pull; `ops.sh model` warns if the model is
   not present in Ollama yet.
+
+### Images, URL import, and vision chat
+
+- **Local uploads:** Files & Editor accepts PNG, JPEG, WebP, and GIF up to
+  10 MB. Images are saved in `projects/<year>/<slug>/attachments/` as
+  `<stem>-<hash>.<ext>` with a hidden `.metadata.json` sidecar for captions,
+  source URLs, dimensions, and hashes.
+- **Public URL import:** the UI warns that saving from a URL contacts the
+  external site once. The backend allows only public http/https image URLs,
+  rejects credentials, loopback/private/link-local addresses (including DNS
+  results and redirect targets), SVG/non-raster responses, unsafe redirects,
+  and files over 10 MB.
+- **Notes and preview:** gallery actions insert Markdown such as
+  `![Caption](attachments/file.png)` into the current note; the Markdown
+  preview renders saved local attachment images inline.
+- **Vision chat:** attach up to 6 saved images (20 MB total) to a message.
+  Images are sent as base64 to local Ollama only. Excluded projects reject
+  their attached images and omit prior history for the turn. Earlier attached
+  images are reloaded from saved project files when still present.
+- **Trash, backups, and deletion:** moving an attachment to recoverable trash
+  carries its metadata so restore keeps the caption and source URL. Project
+  backups include `attachments/` and `.metadata.json`; project deletion moves
+  the whole project folder intact to project trash.
+- **Missing vision model:** if the configured vision model is not pulled, Chat
+  returns a clear error with the exact `ollama pull <model>` command.
 
 ### Logs
 
@@ -104,7 +137,8 @@ bash scripts/ops.sh restart
 - Snapshots are stored in `backup/snapshot-<UTC timestamp>/` (folder mode `700`,
   files mode `600`).
 - Each snapshot contains `projects/`, `second-brain-data/` and a
-  `manifest.json` with every file's size and SHA-256.
+  `manifest.json` with every file's size and SHA-256. Project image attachments
+  and their hidden `.metadata.json` sidecar are included with `projects/`.
 - **Never included:** `auth.json` (credentials stay local and out of backups),
   SQLite `-wal` / `-shm` sidecars, `.lock` files, and `backup/` itself.
 - SQLite files (including Qdrant's local storage) are copied through SQLite's
@@ -224,3 +258,5 @@ suite (`tests/test_backup_restore.py`) performs this round trip on every run.
 | Backup agent didn't run | `launchctl print "gui/$(id -u)/com.secondbrain.backup"`; `tail second-brain-data/logs/backup.err.log` |
 | Launchd agent missing | Re-run `bash scripts/install_launchd.sh` |
 | Stale search results after restore | Click **Reindex Search** or `curl -X POST -H "Authorization: Bearer <token>" http://127.0.0.1:8000/api/reindex` |
+| Vision chat reports missing model | Run `ollama pull <vision-model>` (default `qwen3-vl:8b`), then confirm with `.venv/bin/python -m backend.config show` |
+| Image URL import is blocked | Only public http/https image URLs are allowed; private/local hosts, credentials, SVG, redirects to private addresses, and files over 10 MB are rejected by design |

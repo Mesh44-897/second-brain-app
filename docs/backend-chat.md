@@ -2,7 +2,7 @@
 
 
 
-# Milestone 2 — Streamlit Connected to FastAPI
+# Milestone 2 - Streamlit Connected to FastAPI
 
 ## Outcome
 
@@ -126,7 +126,7 @@ import httpx2
 import streamlit as st
 
 st.title("Second Brain")
-st.caption("Backend echo demonstration — no AI model connected.")
+st.caption("Backend echo demonstration - no AI model connected.")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []

@@ -55,7 +55,7 @@ Ollama is running
 ```
 
 ## 3. Baseline Local Chat Model (`qwen3:8b`)
-Selected `qwen3:8b` (Apache 2.0 license, ~5.2 GB quantized weights—leaves ample RAM headroom on a 24 GB M4 Pro alongside macOS, FastAPI, Streamlit, and Qdrant).
+Selected `qwen3:8b` (Apache 2.0 license, ~5.2 GB quantized weights - leaves ample RAM headroom on a 24 GB M4 Pro alongside macOS, FastAPI, Streamlit, and Qdrant).
 
 ```bash
 ollama pull qwen3:8b

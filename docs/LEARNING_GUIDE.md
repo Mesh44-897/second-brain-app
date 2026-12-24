@@ -1,4 +1,4 @@
-# Local Second Brain — Developer & Architecture Learning Guide
+# Local Second Brain - Developer & Architecture Learning Guide
 
 A consolidated reference of every technical concept, Python pattern, request flow, and security rule we have built and explored together while developing your Local Second Brain on macOS.
 
@@ -10,7 +10,7 @@ A consolidated reference of every technical concept, Python pattern, request flo
 **Answer:** macOS includes an older system Python (`3.9.6`) that operating system scripts depend on. Creating an isolated virtual environment (`.venv` with `Python 3.12.16` managed by `uv`) puts its own Python interpreter and libraries inside `~/second-brain-app/.venv/`. That keeps your app's dependencies cleanly separated and leaves macOS untouched.
 
 ### Q: What is the Loopback Interface (`127.0.0.1`) and why do we lock all three services to it?
-**Answer:** Every computer has a virtual internal network interface called **loopback**, which always uses `127.0.0.1` (`localhost`). By binding **Streamlit** (`127.0.0.1:8501`), **FastAPI/Uvicorn** (`127.0.0.1:8000`), and **Ollama** (`127.0.0.1:11434`) strictly to `127.0.0.1` instead of `0.0.0.0`, macOS guarantees that **only programs running on your Mac** can connect—blocking all incoming traffic from your Wi-Fi, router, or the internet.
+**Answer:** Every computer has a virtual internal network interface called **loopback**, which always uses `127.0.0.1` (`localhost`). By binding **Streamlit** (`127.0.0.1:8501`), **FastAPI/Uvicorn** (`127.0.0.1:8000`), and **Ollama** (`127.0.0.1:11434`) strictly to `127.0.0.1` instead of `0.0.0.0`, macOS guarantees that **only programs running on your Mac** can connect - blocking all incoming traffic from your Wi-Fi, router, or the internet.
 
 ### Q: How do we verify which ports and network interfaces are listening on macOS?
 **Answer:** Using `lsof` ("list open files") in Terminal:
@@ -60,7 +60,7 @@ lsof -nP -iTCP -sTCP:LISTEN | grep -E "8000|8501|11434"
 ## 3. Authentication Flow (`auth.json` & Session Tokens)
 
 ### Q: When is `auth.json` created, and how does Streamlit know whether it exists?
-**Answer:** `second-brain-data/auth.json` is created **once** during your initial account setup (`POST /api/auth/setup`)—never on subsequent logins. Streamlit **never** reads `auth.json` directly from disk; instead, it asks FastAPI over HTTP:
+**Answer:** `second-brain-data/auth.json` is created **once** during your initial account setup (`POST /api/auth/setup`) - never on subsequent logins. Streamlit **never** reads `auth.json` directly from disk; instead, it asks FastAPI over HTTP:
 
 ```text
 1. Browser opens Streamlit (port 8501)
@@ -98,7 +98,7 @@ lsof -nP -iTCP -sTCP:LISTEN | grep -E "8000|8501|11434"
 *   **`-> None` / `-> dict`:** Type annotations documenting what the function returns (`None` means it performs an action like an `assert` check without returning a value; `dict` means it returns a dictionary). Python does not crash if a type hint is mismatched at runtime, but VS Code uses it to catch bugs early and FastAPI uses it to validate API data automatically.
 
 ### Q: What are triple double-quotes (`""" ... """`) in Python?
-**Answer:** Multi-line string literals. Anything between opening `"""` and closing `"""` is treated as one continuous string including all line breaks—ideal for readable SQL schemas (`SCHEMA_SQL = """ ... """`) and function docstrings.
+**Answer:** Multi-line string literals. Anything between opening `"""` and closing `"""` is treated as one continuous string including all line breaks - ideal for readable SQL schemas (`SCHEMA_SQL = """ ... """`) and function docstrings.
 
 ### Q: What is `__init__` inside a Python class?
 **Answer:** Python's initializer method ("dunder init"). Python runs `__init__` automatically whenever a new instance of a class is created, setting up its initial attributes (for example, attaching `self.existing_files` onto our custom `ProjectConflictError`).
@@ -122,7 +122,7 @@ lsof -nP -iTCP -sTCP:LISTEN | grep -E "8000|8501|11434"
 
 ### Q: Why keep ordinary files in `projects/` alongside a SQLite database in `second-brain-data/`?
 **Answer:**
-*   **Plain files (`projects/YYYY/project-name/*.md`)** are the single source of truth—human-readable, portable, and editable in VS Code or any text editor.
+*   **Plain files (`projects/YYYY/project-name/*.md`)** are the single source of truth - human-readable, portable, and editable in VS Code or any text editor.
 *   **SQLite (`second-brain-data/second_brain.db`)** stores fast structured metadata: the project registry (`id`, `slug`, `display_name`, `start_year`, `is_private`), saved conversations/messages, and single-use approval records.
 *   **`PRAGMA journal_mode=WAL;` & `PRAGMA foreign_keys=ON;`:** WAL mode prevents database lock contention during concurrent reads/writes, while `foreign_keys=ON` prevents orphan records.
 
@@ -170,15 +170,15 @@ lsof -nP -iTCP -sTCP:LISTEN | grep -E "8000|8501|11434"
 ### Q: How does Vector Search (`nomic-embed-text` + Qdrant) work, and what are the 768 numbers?
 **Answer:** Instead of matching exact words, an embedding model (`nomic-embed-text`) reads an entire sentence or chunk and converts its overall meaning into a list of **768 floating-point numbers** (a vector). Think of those 768 numbers as 768 invisible sliders measuring concepts like *"woodworking"*, *"personal finance"*, or *"physical dimensions"*.
 *   **Why it helps:** If your file says *"Workplace Pension"* and you ask *"What is my retirement pot?"*, keyword search shares zero words, whereas vector search sees that both vectors sit close together in 768-dimensional space (measured by **cosine similarity**).
-*   **Qdrant Local Mode:** Runs directly inside Python using `QdrantClient(path="second-brain-data/qdrant_storage")`—giving you full cosine similarity search and payload filtering on disk without needing a separate server daemon or web dashboard.
+*   **Qdrant Local Mode:** Runs directly inside Python using `QdrantClient(path="second-brain-data/qdrant_storage")` - giving you full cosine similarity search and payload filtering on disk without needing a separate server daemon or web dashboard.
 
 ### Q: Is RRF a Python package, and how does Hybrid Retrieval work?
-**Answer:** **RRF (Reciprocal Rank Fusion) is not a package**—it is a short mathematical formula we wrote in `backend/hybrid_search.py` to merge **SQLite FTS5** (keyword) and **Qdrant** (semantic) results. Because BM25 scores (e.g., `4.82`) and cosine similarity scores (e.g., `0.81`) use different scales, RRF ignores raw scores and awards points based only on finishing position (`1 / (60 + rank)`):
+**Answer:** **RRF (Reciprocal Rank Fusion) is not a package** - it is a short mathematical formula we wrote in `backend/hybrid_search.py` to merge **SQLite FTS5** (keyword) and **Qdrant** (semantic) results. Because BM25 scores (e.g., `4.82`) and cosine similarity scores (e.g., `0.81`) use different scales, RRF ignores raw scores and awards points based only on finishing position (`1 / (60 + rank)`):
 *   Any chunk found by **both** keyword and semantic search gets points from both lists and rises straight to #1.
 *   Notes with exact numbers (`14mm`) or synonyms (`timber` vs `wood`) are both caught reliably.
 
 ### Q: What are AI Evals (`tests/evals/run_evals.py`) and why do we run them?
-**Answer:** Traditional `pytest` unit tests verify Python plumbing (HTTP codes, SQLite rows, path checks), whereas **AI Evals** grade the language model's actual reasoning on repeatable synthetic tasks—checking missing-info restraint, cross-project math, source citations, prompt-injection resistance, target project selection, and generation speed (`tokens/sec`) on your Mac.
+**Answer:** Traditional `pytest` unit tests verify Python plumbing (HTTP codes, SQLite rows, path checks), whereas **AI Evals** grade the language model's actual reasoning on repeatable synthetic tasks - checking missing-info restraint, cross-project math, source citations, prompt-injection resistance, target project selection, and generation speed (`tokens/sec`) on your Mac.
 
 ---
 
@@ -191,7 +191,7 @@ lsof -nP -iTCP -sTCP:LISTEN | grep -E "8000|8501|11434"
 **Answer:** Markdown files are the source of truth. Because the existing indexing pipeline scans all supported files recursively inside each project, files in `brain-dumps/` are automatically chunked into SQLite FTS5 and Qdrant during chat/reindex. That means capture, editor editing, manual editing in VS Code, retrieval, citations, and backup all reuse the same file-based architecture with zero schema migration. `list_brain_dumps()` reads the folder from disk newest-first to render the Recent Brain Dumps cards and excerpts.
 
 ### Q: Why did we fix the public-search sanitizer fallback?
-**Answer:** Earlier, if `generate_public_search_query()` failed (for example local Ollama was temporarily unavailable), `backend/main.py` fell back to `clean_search_query(cleaned)`—the raw user question. That raw text might contain private balances, names, or project details, which would violate the exact-query public approval boundary. Now a sanitizer failure queues **nothing** and tells the user they can manually queue a generic query in **Pending Approvals**. Two tests in `tests/test_research.py` assert that private text is never persisted as a research request and that a successful distillation queues only the sanitized query.
+**Answer:** Earlier, if `generate_public_search_query()` failed (for example local Ollama was temporarily unavailable), `backend/main.py` fell back to `clean_search_query(cleaned)` - the raw user question. That raw text might contain private balances, names, or project details, which would violate the exact-query public approval boundary. Now a sanitizer failure queues **nothing** and tells the user they can manually queue a generic query in **Pending Approvals**. Two tests in `tests/test_research.py` assert that private text is never persisted as a research request and that a successful distillation queues only the sanitized query.
 
 ### Q: How can Playwright test Streamlit without disturbing my real notes, credentials, or services?
 **Answer:** `tests/e2e/conftest.py` starts an isolated stack per test on dynamic `127.0.0.1` ports with temporary directories for `SB_AUTH_FILE`, `SB_DB_PATH`, `SB_PROJECTS_ROOT`, `SB_TRASH_ROOT`, and `SB_QDRANT_PATH`. A deterministic `fake_ollama.py` supplies `/api/chat` and `/api/embed` (including trigger strings for proposals, research, and errors), and `fake_backend.py` swaps only the DuckDuckGo search call for offline fixed results. The frontend supports `SB_API_BASE`, so no test touches the real ports `8000`/`8501`, the real `11434` Ollama models, or real `projects/` / `second-brain-data/`.

@@ -113,6 +113,7 @@ def trash_project_file(
     confirm_filename: str,
     projects_root: Path = DEFAULT_PROJECTS_ROOT,
     trash_root: Path = DEFAULT_TRASH_ROOT,
+    extra_metadata: dict | None = None,
 ) -> dict:
     """
     Move a single file into application-managed trash after verifying
@@ -144,6 +145,8 @@ def trash_project_file(
         "filename": target.name,
         "trashed_at": datetime.now(timezone.utc).isoformat(),
     }
+    if extra_metadata:
+        metadata.update(extra_metadata)
     atomic_write_text(item_dir / "metadata.json", json.dumps(metadata, indent=2))
     return metadata
 
@@ -171,5 +174,9 @@ def restore_trashed_file(
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(trashed_file), str(destination))
+    if metadata.get("attachment_metadata"):
+        from backend.attachments import restore_attachment_metadata
+
+        restore_attachment_metadata({**metadata, "_projects_root": projects_root})
     shutil.rmtree(item_dir)
     return metadata
