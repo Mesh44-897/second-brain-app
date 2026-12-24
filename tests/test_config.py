@@ -10,6 +10,7 @@ from backend.auth import create_session_token, revoke_session_token
 from backend.config import (
     get_chat_model,
     get_embed_model,
+    get_vision_model,
     read_config_file,
     resolve_setting,
     update_config_file,
@@ -20,12 +21,15 @@ from backend.main import app
 def test_config_env_has_model_settings_and_getters_match(monkeypatch) -> None:
     monkeypatch.delenv("OLLAMA_CHAT_MODEL", raising=False)
     monkeypatch.delenv("OLLAMA_EMBED_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_VISION_MODEL", raising=False)
 
     values = read_config_file(config.CONFIG_FILE)
     assert values.get("OLLAMA_CHAT_MODEL")
     assert values.get("OLLAMA_EMBED_MODEL")
+    assert values.get("OLLAMA_VISION_MODEL")
     assert get_chat_model() == values["OLLAMA_CHAT_MODEL"]
     assert get_embed_model() == values["OLLAMA_EMBED_MODEL"]
+    assert get_vision_model() == values["OLLAMA_VISION_MODEL"]
 
 
 def test_resolve_setting_precedence_env_over_file_over_default(tmp_path: Path) -> None:
@@ -76,8 +80,10 @@ def test_resolve_setting_precedence_env_over_file_over_default(tmp_path: Path) -
 def test_getters_follow_environment_override(monkeypatch) -> None:
     monkeypatch.setenv("OLLAMA_CHAT_MODEL", "custom-chat:14b")
     monkeypatch.setenv("OLLAMA_EMBED_MODEL", "custom-embed")
+    monkeypatch.setenv("OLLAMA_VISION_MODEL", "custom-vision:8b")
     assert get_chat_model() == "custom-chat:14b"
     assert get_embed_model() == "custom-embed"
+    assert get_vision_model() == "custom-vision:8b"
 
 
 def test_update_config_file_updates_in_place_and_appends(tmp_path: Path) -> None:
@@ -114,15 +120,21 @@ def test_config_cli_show_and_set_chat_model(tmp_path: Path, monkeypatch, capsys)
     monkeypatch.setattr(config, "CONFIG_FILE", config_path)
     monkeypatch.delenv("OLLAMA_CHAT_MODEL", raising=False)
     monkeypatch.delenv("OLLAMA_EMBED_MODEL", raising=False)
+    monkeypatch.delenv("OLLAMA_VISION_MODEL", raising=False)
 
     assert config.main(["show"]) == 0
     show_output = capsys.readouterr().out
-    assert "Chat model:  cli-model" in show_output
-    assert "Embed model: nomic-embed-text" in show_output
+    assert "Chat model:   cli-model" in show_output
+    assert "Embed model:  nomic-embed-text" in show_output
+    assert "Vision model: qwen3-vl:8b" in show_output
 
     assert config.main(["set-chat-model", "qwen3:14b"]) == 0
     assert read_config_file(config_path)["OLLAMA_CHAT_MODEL"] == "qwen3:14b"
     assert "qwen3:14b" in capsys.readouterr().out
+
+    assert config.main(["set-vision-model", "qwen3-vl:8b"]) == 0
+    assert read_config_file(config_path)["OLLAMA_VISION_MODEL"] == "qwen3-vl:8b"
+    assert "qwen3-vl:8b" in capsys.readouterr().out
 
 
 def test_health_and_chat_follow_configured_model(tmp_path: Path, monkeypatch) -> None:
@@ -131,6 +143,7 @@ def test_health_and_chat_follow_configured_model(tmp_path: Path, monkeypatch) ->
     db_path = tmp_path / "configured_model.db"
     monkeypatch.setenv("SB_DB_PATH", str(db_path))
     monkeypatch.setenv("OLLAMA_CHAT_MODEL", "configured-chat:14b")
+    monkeypatch.setenv("OLLAMA_VISION_MODEL", "configured-vision:8b")
     monkeypatch.setattr(main, "sync_all_indexes", lambda **_kwargs: {})
     monkeypatch.setattr(main, "hybrid_retrieve", lambda *_args, **_kwargs: [])
 
@@ -143,6 +156,7 @@ def test_health_and_chat_follow_configured_model(tmp_path: Path, monkeypatch) ->
         assert health.json() == {
             "status": "ok",
             "model": "configured-chat:14b",
+            "vision_model": "configured-vision:8b",
         }
 
         mock_result = {

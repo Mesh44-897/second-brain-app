@@ -1,6 +1,9 @@
 from datetime import datetime
+import base64
 import os
 import re
+from urllib.parse import quote
+
 import httpx2
 import streamlit as st
 
@@ -44,6 +47,65 @@ def api_delete(path: str, payload: dict) -> httpx2.Response:
         timeout=60.0,
         trust_env=False,
     )
+
+LOCAL_IMAGE_MD_RE = re.compile(r"!\[((?:\\.|[^\]])*)\]\((attachments/[^)\s]+)\)")
+
+
+def attachment_response(project_rel_path: str, filename: str) -> httpx2.Response | None:
+    parts = str(project_rel_path).split("/", 1)
+    if len(parts) != 2:
+        return None
+    year_str, slug_str = parts
+    return api_get(
+        f"/api/projects/{year_str}/{slug_str}/attachments/{quote(filename, safe='')}"
+    )
+
+
+def render_markdown_preview(
+    text: str,
+    year_str: str,
+    slug_str: str,
+    attachments_by_path: dict[str, dict],
+) -> None:
+    """Render Markdown while previewing saved local attachment images inline."""
+    matches = list(LOCAL_IMAGE_MD_RE.finditer(text))
+    if not matches:
+        st.markdown(text)
+        return
+
+    last_end = 0
+    for match in matches:
+        before = text[last_end:match.start()]
+        if before.strip():
+            st.markdown(before)
+        alt_text = re.sub(r"\\([\[\]\\])", r"\1", match.group(1))
+        relative_path = match.group(2)
+        attachment = attachments_by_path.get(relative_path)
+        if attachment:
+            image_resp = api_get(
+                f"/api/projects/{year_str}/{slug_str}/attachments/"
+                f"{quote(attachment['filename'], safe='')}"
+            )
+            if image_resp.status_code == 200:
+                st.image(
+                    image_resp.content,
+                    caption=alt_text or attachment.get("caption") or attachment["filename"],
+                    alt=alt_text or attachment.get("caption") or attachment["filename"],
+                    width=520,
+                )
+            else:
+                st.warning(
+                    f"Could not load local image `{relative_path}`: "
+                    f"{response_error_detail(image_resp, 'image load failed')}"
+                )
+        else:
+            st.caption(f"Image not yet saved in this project: `{relative_path}`")
+        last_end = match.end()
+
+    rest = text[last_end:]
+    if rest.strip():
+        st.markdown(rest)
+
 
 def response_error_detail(resp: httpx2.Response, fallback: str) -> str:
     """Extract a clear error message even when a server returns non-JSON text."""
@@ -154,6 +216,12 @@ for key, default in (
     ("pending_tab", None),
     ("chat_notice", None),
     ("project_notice", None),
+    ("attachment_notice", None),
+    ("attachment_upload_nonce", 0),
+    ("attachment_url_nonce", 0),
+    ("chat_attach_nonce", 0),
+    ("chat_pending_attachments", None),
+    ("pending_editor_insert", None),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
@@ -229,6 +297,10 @@ with st.sidebar:
         st.session_state.last_research_output = None
         st.session_state.chat_notice = None
         st.session_state.project_notice = None
+        st.session_state.attachment_notice = None
+        st.session_state.chat_pending_attachments = None
+        st.session_state.pending_editor_insert = None
+        st.session_state.chat_attach_nonce = 0
         st.session_state.active_tab = "files"
         st.session_state.pending_tab = None
         st.session_state.pop("workspace_tabs", None)
@@ -429,6 +501,7 @@ for tab_id, tab in zip(TAB_IDS, workspace_tabs):
         break
 tab_files, tab_dump, tab_chat, tab_approvals, tab_trash, tab_backups = workspace_tabs
 
+project_attachments: list[dict] = []
 with tab_files:
     if not selected_project:
         st.info("Create or select a project in the sidebar to browse and edit files.")
@@ -437,8 +510,23 @@ with tab_files:
         year_str, slug_str = rel_proj.split("/", 1)
         st.subheader(f"{selected_project['display_name']} (`projects/{rel_proj}/`)")
 
+        attachment_notice = st.session_state.pop("attachment_notice", None)
+        if attachment_notice:
+            st.success(attachment_notice)
+
+        attachments_resp = api_get(f"/api/projects/{year_str}/{slug_str}/attachments")
+        if attachments_resp.status_code == 200:
+            project_attachments = attachments_resp.json().get("attachments", [])
+        else:
+            st.warning(
+                response_error_detail(
+                    attachments_resp, "Could not load project images."
+                )
+            )
+
         files_resp = api_get(f"/api/projects/{year_str}/{slug_str}/files")
         file_list = files_resp.json().get("files", []) if files_resp.status_code == 200 else []
+        chosen_file = None
         if not file_list:
             st.warning("This project folder currently has no active files.")
         else:
@@ -450,6 +538,25 @@ with tab_files:
             if read_resp.status_code == 200:
                 file_data = read_resp.json()
                 current_sha = file_data["sha256"]
+                editor_key = f"ed_{rel_proj}_{chosen_file}_{current_sha[:8]}"
+
+                pending_insert = st.session_state.pop("pending_editor_insert", None)
+                if (
+                    pending_insert
+                    and pending_insert.get("project") == rel_proj
+                    and pending_insert.get("file") == chosen_file
+                ):
+                    existing_draft = st.session_state.get(editor_key)
+                    if not isinstance(existing_draft, str):
+                        existing_draft = file_data["content"]
+                    addition = str(pending_insert.get("markdown") or "").strip()
+                    if addition:
+                        st.session_state[editor_key] = (
+                            existing_draft.rstrip() + "\n\n" + addition + "\n"
+                            if existing_draft.strip()
+                            else addition + "\n"
+                        )
+
                 col_edit, col_preview = st.columns(2)
                 with col_edit:
                     st.markdown("**Edit Source**")
@@ -457,7 +564,7 @@ with tab_files:
                         "File content",
                         value=file_data["content"],
                         height=300,
-                        key=f"ed_{rel_proj}_{chosen_file}_{current_sha[:8]}",
+                        key=editor_key,
                     )
                     if st.button("Save Changes", type="primary"):
                         save_resp = api_post(
@@ -475,7 +582,15 @@ with tab_files:
                             st.error(response_error_detail(save_resp, "Save failed."))
                 with col_preview:
                     st.markdown("**Markdown Preview**")
-                    st.markdown(edited_text)
+                    attachments_by_path = {
+                        item["relative_path"]: item for item in project_attachments
+                    }
+                    render_markdown_preview(
+                        edited_text,
+                        year_str,
+                        slug_str,
+                        attachments_by_path,
+                    )
 
                 st.divider()
                 with st.expander("Move File to Recoverable Trash"):
@@ -494,6 +609,201 @@ with tab_files:
                                 st.rerun()
                             else:
                                 st.error(response_error_detail(tr_resp, "Trash failed."))
+            else:
+                st.error(
+                    response_error_detail(read_resp, "Could not load the selected file.")
+                )
+
+        st.divider()
+        st.markdown("### Project Images & Attachments")
+        st.caption(
+            "Saved inside this project's `attachments/` folder, so images travel "
+            "with backups, project deletion, and trash. Formats: PNG, JPEG, WebP, "
+            "GIF; maximum 10 MB per image."
+        )
+
+        upload_nonce = st.session_state.get("attachment_upload_nonce", 0)
+        with st.expander("Upload Image from This Mac", expanded=False):
+            with st.form(
+                f"upload_attachment_form_{rel_proj}_{upload_nonce}",
+                clear_on_submit=True,
+            ):
+                uploaded_file = st.file_uploader(
+                    "Choose an image file",
+                    type=["png", "jpg", "jpeg", "webp", "gif"],
+                    key=f"upload_attachment_file_{rel_proj}_{upload_nonce}",
+                )
+                upload_caption = st.text_input(
+                    "Upload caption (optional)",
+                    key=f"upload_attachment_caption_{rel_proj}_{upload_nonce}",
+                )
+                upload_submitted = st.form_submit_button("Save Uploaded Image")
+            if upload_submitted:
+                if uploaded_file is None:
+                    st.error("Choose an image file before saving.")
+                else:
+                    upload_resp = api_post(
+                        f"/api/projects/{year_str}/{slug_str}/attachments",
+                        {
+                            "filename": uploaded_file.name,
+                            "content_base64": base64.b64encode(
+                                uploaded_file.getvalue()
+                            ).decode("ascii"),
+                            "caption": upload_caption,
+                        },
+                    )
+                    if upload_resp.status_code == 200:
+                        saved = upload_resp.json()["attachment"]
+                        st.session_state.attachment_notice = (
+                            f"Saved image `{saved['filename']}`."
+                        )
+                        st.session_state.attachment_upload_nonce = upload_nonce + 1
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(
+                                upload_resp, "Could not save uploaded image."
+                            )
+                        )
+
+        url_nonce = st.session_state.get("attachment_url_nonce", 0)
+        with st.expander("Save Image from a Public URL", expanded=False):
+            st.caption(
+                "Saving from a URL contacts that external site once. Only public "
+                "http/https image links are allowed; local/private network "
+                "addresses and unsafe redirects are blocked."
+            )
+            with st.form(
+                f"import_attachment_url_form_{rel_proj}_{url_nonce}",
+                clear_on_submit=True,
+            ):
+                image_url = st.text_input(
+                    "Public Image URL (http/https)",
+                    placeholder="https://example.com/gate-design.jpg",
+                    key=f"import_attachment_url_{rel_proj}_{url_nonce}",
+                )
+                url_caption = st.text_input(
+                    "URL caption (optional)",
+                    key=f"import_attachment_caption_{rel_proj}_{url_nonce}",
+                )
+                url_submitted = st.form_submit_button("Download & Save Image")
+            if url_submitted:
+                if not image_url.strip():
+                    st.error("Enter a public image URL first.")
+                else:
+                    with st.spinner("Downloading image..."):
+                        url_resp = api_post(
+                            f"/api/projects/{year_str}/{slug_str}/attachments/import-url",
+                            {"url": image_url.strip(), "caption": url_caption},
+                        )
+                    if url_resp.status_code == 200:
+                        saved = url_resp.json()["attachment"]
+                        st.session_state.attachment_notice = (
+                            f"Saved image `{saved['filename']}` from URL."
+                        )
+                        st.session_state.attachment_url_nonce = url_nonce + 1
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(
+                                url_resp, "Could not save image from URL."
+                            )
+                        )
+
+        if not project_attachments:
+            st.info("No saved images in this project yet.")
+        else:
+            for attachment in project_attachments:
+                filename = attachment["filename"]
+                full_path = f"{rel_proj}/attachments/{filename}"
+                with st.container(border=True):
+                    image_col, info_col = st.columns([1, 2])
+                    with image_col:
+                        image_resp = api_get(
+                            f"/api/projects/{year_str}/{slug_str}/attachments/"
+                            f"{quote(filename, safe='')}"
+                        )
+                        if image_resp.status_code == 200:
+                            st.image(
+                                image_resp.content,
+                                caption=attachment.get("caption") or filename,
+                                alt=attachment.get("caption") or filename,
+                                width=320,
+                            )
+                        else:
+                            st.warning(
+                                response_error_detail(
+                                    image_resp, "Could not load this image."
+                                )
+                            )
+                    with info_col:
+                        st.markdown(
+                            f"**{attachment.get('caption') or filename}**"
+                        )
+                        st.caption(
+                            f"`{attachment['relative_path']}` · "
+                            f"{attachment.get('width', 0)}×{attachment.get('height', 0)} · "
+                            f"{attachment.get('size_bytes', 0):,} bytes"
+                        )
+                        if attachment.get("source_url"):
+                            st.caption(f"Source URL: {attachment['source_url']}")
+                        st.code(attachment["markdown"], language="markdown")
+
+                        action_cols = st.columns(2)
+                        if chosen_file:
+                            if action_cols[0].button(
+                                f"Insert Markdown in Current Note ({filename})",
+                                key=f"insert_attachment_{filename}",
+                            ):
+                                st.session_state.pending_editor_insert = {
+                                    "project": rel_proj,
+                                    "file": chosen_file,
+                                    "markdown": attachment["markdown"],
+                                }
+                                st.rerun()
+                        else:
+                            action_cols[0].caption(
+                                "Open a note above to insert this image."
+                            )
+                        if action_cols[1].button(
+                            f"Ask in Chat About Image ({filename})",
+                            key=f"ask_attachment_{filename}",
+                        ):
+                            st.session_state.chat_pending_attachments = [full_path]
+                            select_workspace_tab("chat")
+                            st.rerun()
+
+                        with st.expander(f"Move {filename} to Recoverable Trash"):
+                            st.warning(
+                                f"Type `{filename}` and confirm to move this image "
+                                "to recoverable trash."
+                            )
+                            with st.form(f"trash_attachment_form_{filename}"):
+                                confirm_attachment = st.text_input(
+                                    "Confirm image filename",
+                                    key=f"confirm_trash_attachment_{filename}",
+                                )
+                                if st.form_submit_button("Move Attachment to Trash"):
+                                    trash_resp = api_post(
+                                        f"/api/projects/{year_str}/{slug_str}/attachments/"
+                                        f"{quote(filename, safe='')}/trash",
+                                        {"confirm_filename": confirm_attachment},
+                                    )
+                                    if trash_resp.status_code == 200:
+                                        meta = trash_resp.json()["trashed"]
+                                        st.session_state.recent_trash.append(meta)
+                                        st.session_state.attachment_notice = (
+                                            f"Moved image `{filename}` to recoverable "
+                                            f"trash (ID: {meta['trash_id']})."
+                                        )
+                                        st.rerun()
+                                    else:
+                                        st.error(
+                                            response_error_detail(
+                                                trash_resp,
+                                                "Could not move image to trash.",
+                                            )
+                                        )
 
 with tab_dump:
     st.subheader("Brain Dump")
@@ -577,8 +887,15 @@ with tab_dump:
 
 with tab_chat:
     active_rel = selected_project["relative_path"] if selected_project else None
+    active_year = active_slug = None
+    if active_rel:
+        active_year, active_slug = active_rel.split("/", 1)
     st.caption(
         f"Hybrid RAG (FTS5 + Qdrant) | Active project: `{active_rel or 'None'}`"
+    )
+    st.caption(
+        "Attach saved project images below to ask the local Ollama vision model "
+        "about them. Results stay local."
     )
     chat_notice = st.session_state.pop("chat_notice", None)
     if chat_notice:
@@ -596,7 +913,8 @@ with tab_chat:
     if excluded_ids:
         st.info(
             "Excluded projects are omitted from retrieved notes and "
-            "earlier conversation history for this turn."
+            "earlier conversation history for this turn. Attached images from "
+            "excluded projects are rejected and not sent."
         )
 
     saved_messages = []
@@ -609,6 +927,27 @@ with tab_chat:
 
     for msg in saved_messages:
         with st.chat_message(msg["role"]):
+            message_attachments = msg.get("attachments") or []
+            if message_attachments:
+                thumb_cols = st.columns(min(3, len(message_attachments)))
+                for idx, attachment in enumerate(message_attachments):
+                    att_proj = str(attachment.get("project_rel_path") or "")
+                    att_name = str(attachment.get("filename") or "")
+                    with thumb_cols[idx % len(thumb_cols)]:
+                        att_resp = (
+                            attachment_response(att_proj, att_name)
+                            if att_proj and att_name
+                            else None
+                        )
+                        if att_resp is not None and att_resp.status_code == 200:
+                            st.image(
+                                att_resp.content,
+                                caption=attachment.get("caption") or att_name,
+                                alt=attachment.get("caption") or att_name,
+                                width=220,
+                            )
+                        else:
+                            st.caption(f"Image no longer available: `{att_name}`")
             st.write(msg["content"])
             if msg["role"] == "assistant" and msg.get("model"):
                 total = msg.get("input_tokens", 0) + msg.get("output_tokens", 0)
@@ -626,10 +965,90 @@ with tab_chat:
                     f"(matched by **{modes}**, RRF `{src['rrf_score']}`)"
                 )
 
+    attachment_options = {
+        item["filename"]: item for item in project_attachments
+    }
+    attach_widget_key = (
+        f"chat_attach_{st.session_state.chat_attach_nonce}_{active_rel or 'none'}"
+    )
+    pending_attachments = st.session_state.pop("chat_pending_attachments", None)
+    if pending_attachments is not None and active_rel:
+        prefix = f"{active_rel}/attachments/"
+        pending_names: list[str] = []
+        for pending_path in pending_attachments or []:
+            text_path = str(pending_path)
+            if text_path.startswith(prefix):
+                name = text_path[len(prefix):]
+                if name in attachment_options:
+                    pending_names.append(name)
+        st.session_state[attach_widget_key] = pending_names
+
+    selected_attachment_names: list[str] = []
+    if attachment_options:
+        attach_expanded = bool(st.session_state.get(attach_widget_key))
+        with st.expander(
+            "Attach saved project images to your next message",
+            expanded=attach_expanded,
+        ):
+            selected_attachment_names = st.multiselect(
+                "Choose image(s) to send with the next message",
+                options=list(attachment_options.keys()),
+                format_func=lambda name: (
+                    f"{attachment_options[name].get('caption') or name} — {name}"
+                ),
+                key=attach_widget_key,
+            )
+            if selected_attachment_names:
+                thumb_cols = st.columns(min(3, len(selected_attachment_names)))
+                for idx, name in enumerate(selected_attachment_names):
+                    attachment = attachment_options[name]
+                    att_resp = api_get(
+                        f"/api/projects/{active_year}/{active_slug}/attachments/"
+                        f"{quote(name, safe='')}"
+                    )
+                    with thumb_cols[idx % len(thumb_cols)]:
+                        if att_resp.status_code == 200:
+                            st.image(
+                                att_resp.content,
+                                caption=attachment.get("caption") or name,
+                                alt=attachment.get("caption") or name,
+                                width=180,
+                            )
+                        else:
+                            st.warning(
+                                f"Could not load `{name}`: "
+                                f"{response_error_detail(att_resp, 'image load failed')}"
+                            )
+                st.caption(
+                    "These images will be sent to your local Ollama vision model "
+                    "with the next message."
+                )
+            else:
+                st.caption("Pick one or more saved images from this project.")
+    else:
+        st.caption(
+            "Save an image in Files & Editor to attach it here for vision chat."
+        )
+
     prompt = st.chat_input("Ask across your projects or request a public search...")
     if prompt:
+        selected_attachments = [
+            attachment_options[name]
+            for name in selected_attachment_names
+            if name in attachment_options
+        ]
+        attachment_paths = [
+            f"{active_rel}/attachments/{attachment['filename']}"
+            for attachment in selected_attachments
+            if active_rel
+        ]
         with st.chat_message("user"):
             st.write(prompt)
+            if selected_attachments:
+                st.caption(
+                    "Attached images: "
+                    + ", ".join(item["filename"] for item in selected_attachments)
+                )
         res = api_post(
             "/chat",
             {
@@ -637,12 +1056,14 @@ with tab_chat:
                 "conversation_id": st.session_state.active_conversation_id,
                 "project_rel_path": active_rel,
                 "excluded_project_ids": excluded_ids,
+                "attachment_paths": attachment_paths,
             },
         )
         if res.status_code == 200:
             data = res.json()
             st.session_state.active_conversation_id = data["conversation_id"]
             st.session_state.last_sources = data.get("sources", [])
+            st.session_state.chat_attach_nonce += 1
             st.rerun()
         else:
             st.error(response_error_detail(res, "Chat failed."))

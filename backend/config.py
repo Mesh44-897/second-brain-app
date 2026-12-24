@@ -25,6 +25,7 @@ LOOPBACK_IP = ".".join(["127", "0", "0", "1"])
 DEFAULT_OLLAMA_BASE_URL = f"http://{LOOPBACK_IP}:11434"
 DEFAULT_CHAT_MODEL = "qwen3:8b"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
+DEFAULT_VISION_MODEL = "qwen3-vl:8b"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -103,6 +104,10 @@ def get_embed_model() -> str:
     return resolve_setting("OLLAMA_EMBED_MODEL", DEFAULT_EMBED_MODEL)
 
 
+def get_vision_model() -> str:
+    return resolve_setting("OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL)
+
+
 def update_config_file(
     key: str,
     value: str,
@@ -155,6 +160,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "set-chat-model", help="Write OLLAMA_CHAT_MODEL to config.env."
     )
     set_chat.add_argument("model")
+    set_vision = subparsers.add_parser(
+        "set-vision-model", help="Write OLLAMA_VISION_MODEL to config.env."
+    )
+    set_vision.add_argument("model")
     return parser
 
 
@@ -167,9 +176,13 @@ def main(argv: list[str] | None = None) -> int:
         embed_value, embed_source = resolve_setting_with_source(
             "OLLAMA_EMBED_MODEL", DEFAULT_EMBED_MODEL
         )
+        vision_value, vision_source = resolve_setting_with_source(
+            "OLLAMA_VISION_MODEL", DEFAULT_VISION_MODEL
+        )
         print(f"Config file: {CONFIG_FILE}")
-        print(f"Chat model:  {chat_value} ({chat_source})")
-        print(f"Embed model: {embed_value} ({embed_source})")
+        print(f"Chat model:   {chat_value} ({chat_source})")
+        print(f"Embed model:  {embed_value} ({embed_source})")
+        print(f"Vision model: {vision_value} ({vision_source})")
         return 0
     if args.command == "set-chat-model":
         try:
@@ -178,6 +191,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}")
             return 2
         print(f"OLLAMA_CHAT_MODEL={args.model.strip()} written to {path}")
+        return 0
+    if args.command == "set-vision-model":
+        try:
+            path = update_config_file("OLLAMA_VISION_MODEL", args.model)
+        except ValueError as exc:
+            print(f"Error: {exc}")
+            return 2
+        print(f"OLLAMA_VISION_MODEL={args.model.strip()} written to {path}")
         return 0
     return 2
 

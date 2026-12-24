@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS messages (
     model TEXT NULL,
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     created_at TEXT NOT NULL,
     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
 );
@@ -61,6 +62,15 @@ def get_connection(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
 
 
 def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
-    """Create all core application tables if they do not already exist."""
+    """Create core tables and apply additive migrations for existing databases."""
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        if "attachments_json" not in columns:
+            conn.execute(
+                "ALTER TABLE messages "
+                "ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'"
+            )

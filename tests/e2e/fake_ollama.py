@@ -9,6 +9,7 @@ Run standalone with: python tests/e2e/fake_ollama.py --port 11435
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -53,6 +54,29 @@ def _chat_reply(messages: list[dict]) -> tuple[int, str]:
 
     if "Convert the user's question into a short, generic web search query" in system_text:
         return _query_generation_reply(user_text)
+
+    image_count = 0
+    image_bytes = 0
+    for message in messages:
+        if message.get("role") != "user":
+            continue
+        for encoded in message.get("images") or []:
+            if not isinstance(encoded, str) or not encoded.strip():
+                return 400, "invalid image payload"
+            try:
+                decoded = base64.b64decode(encoded, validate=True)
+            except Exception:
+                return 400, "invalid base64 image"
+            if not decoded:
+                return 400, "empty image payload"
+            image_count += 1
+            image_bytes += len(decoded)
+    if image_count:
+        return (
+            200,
+            f"Vision test reply: analyzed {image_count} image(s) "
+            f"({image_bytes} bytes).",
+        )
 
     if "TRIGGER_SUMMARY_500" in user_text:
         return 500, "simulated public-summary failure"

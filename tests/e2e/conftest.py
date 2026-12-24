@@ -119,6 +119,7 @@ def stack(tmp_path, fake_ollama):
             "SB_BACKUP_ROOT": str(backup_dir),
             "OLLAMA_BASE_URL": fake_ollama,
             "OLLAMA_CHAT_MODEL": "e2e-test-model",
+            "OLLAMA_VISION_MODEL": "e2e-vision-model",
             "PYTHONUNBUFFERED": "1",
         }
     )

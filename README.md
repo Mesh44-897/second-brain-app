@@ -13,6 +13,16 @@ you explicitly approve a public web search query.
 - **Projects & Markdown files** - create projects, browse and edit Markdown
   files with live preview, save atomically with stale-edit protection, and move
   files to a recoverable trash.
+- **Project image attachments** - upload PNG, JPEG, WebP, or GIF images up to
+  10 MB, or explicitly save an image from a public URL. Images are stored under
+  `projects/<year>/<slug>/attachments/` with captions and Markdown links, can be
+  inserted directly into notes, preview inline, and move to recoverable trash
+  with their metadata. URL import blocks SVG, credentials, local/private
+  addresses, unsafe redirects, and files over 10 MB.
+- **Local vision chat** - attach up to 6 saved project images (20 MB total) to a
+  chat message. When images are attached, the app switches to a local Ollama
+  vision model (`qwen3-vl:8b` by default), keeps image processing local,
+  respects excluded projects, and restores earlier images from saved history.
 - **Safe project deletion** - delete a project from the sidebar or CLI after
   typing its exact display name; the folder moves to recoverable trash, search
   indexes and pending proposals are cleaned up, and chat threads/backups stay
@@ -71,9 +81,9 @@ FastAPI backend (backend/main.py)
   ├── SQLite (second-brain-data/second_brain.db): projects, conversations,
   │   messages, approvals, research logs, FTS5 keyword index
   ├── Qdrant local storage (second-brain-data/qdrant_storage/): embeddings
-  ├── Local files (projects/): your Markdown notes and brain dumps
+  ├── Local files (projects/): your Markdown notes, brain dumps, and images
   ├── Backups (backup/): rolling verified snapshots
-  ├── Ollama on 127.0.0.1:11434: local chat + embedding models
+  ├── Ollama on 127.0.0.1:11434: local chat, embedding, and vision models
   └── DuckDuckGo (only after explicit approval of a sanitized query)
 ```
 
@@ -84,6 +94,7 @@ Key backend modules:
 | `backend/main.py` | FastAPI routes, chat flow, retrieval orchestration, backups API |
 | `backend/projects.py` | Project registry, safe path resolution, atomic writes, safe deletion + trash + CLI |
 | `backend/files.py` | File list/read/write, SHA-256 checks, recoverable trash |
+| `backend/attachments.py` | Raster image validation/storage, metadata sidecars, safe public URL import |
 | `backend/brain_dumps.py` | Timestamped Markdown brain dumps |
 | `backend/keyword_index.py` | Chunking + SQLite FTS5 BM25 keyword search |
 | `backend/vector_index.py` | Ollama embeddings + Qdrant local vector search |
@@ -100,7 +111,8 @@ Key backend modules:
   itself is standard FastAPI + Streamlit)
 - Python 3.12 and [uv](https://docs.astral.sh/uv/)
 - [Ollama](https://ollama.com) with local models pulled (defaults:
-  `qwen3:8b` for chat and `nomic-embed-text` for embeddings)
+  `qwen3:8b` for chat, `nomic-embed-text` for embeddings, and `qwen3-vl:8b`
+  for vision when images are attached)
 - A Chromium browser for the optional Playwright E2E tests
 
 ## Quick start
@@ -120,6 +132,7 @@ launchctl setenv OLLAMA_HOST "127.0.0.1:11434"
 brew services start ollama
 ollama pull qwen3:8b
 ollama pull nomic-embed-text
+ollama pull qwen3-vl:8b
 
 # 3. Start the backend (terminal 1)
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
@@ -155,6 +168,7 @@ Model settings live in `config.env` at the repository root:
 ```dotenv
 OLLAMA_CHAT_MODEL=qwen3:8b
 OLLAMA_EMBED_MODEL=nomic-embed-text
+OLLAMA_VISION_MODEL=qwen3-vl:8b
 ```
 
 Resolution order is: real environment variable > `config.env` > built-in
@@ -164,13 +178,17 @@ same file.
 ```bash
 ollama pull qwen3:14b
 bash scripts/ops.sh model qwen3:14b   # updates config.env
+ollama pull qwen3-vl:8b
+bash scripts/ops.sh vision-model qwen3-vl:8b   # updates config.env
 bash scripts/ops.sh restart
 bash scripts/ops.sh status
 ```
 
-- Changing the **chat model** needs a restart only - no reindexing.
+- Changing the **chat or vision model** needs a restart only - no reindexing.
 - Changing the **embedding model** requires clicking **Reindex Search** in the
   app so stored vectors are regenerated.
+- If an image is attached and the vision model is missing, Chat shows the exact
+  `ollama pull` command to run.
 - You can compare candidate models with `python tests/evals/run_evals.py --model <name>`.
 
 ## Deleting a project
@@ -200,9 +218,9 @@ never touch your real projects or database.
 source .venv/bin/activate
 uv pip install -r requirements-dev.txt
 
-python -m pytest tests --ignore=tests/e2e -q   # 57 unit/API tests
+python -m pytest tests --ignore=tests/e2e -q   # 71 unit/API tests
 playwright install chromium
-python -m pytest tests/e2e -q                  # 20 browser E2E tests
+python -m pytest tests/e2e -q                  # 21 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark
 ```
 
@@ -221,7 +239,15 @@ python tests/e2e/live_smoke.py
   `projects/` and `second-brain-data/` on your Mac. They are git-ignored.
 - **Credentials stay local:** `second-brain-data/auth.json` stores the hashed
   local account. It is excluded from backups and never leaves the machine.
-- **No cloud AI:** chat and embeddings are computed by local Ollama models.
+- **No cloud AI:** chat, embeddings, and image understanding are computed by
+  local Ollama models. Attached images never leave your Mac.
+- **Explicit image URL import:** saving an image from a URL contacts that
+  external site once after showing a warning. Only public http/https image links
+  are allowed; credentials, loopback/private/link-local addresses, SVG,
+  unsafe redirects, and oversized responses are blocked.
+- **Project image isolation:** images are stored inside the owning project, are
+  included in backups and project deletion/trash workflows, and are rejected
+  from vision chat when their project is excluded.
 - **Explicit public research gate:** web search is never silent. The exact
   outgoing query is shown for approval and should contain no private details,
   the model is instructed to sanitize queries and failures do not queue raw

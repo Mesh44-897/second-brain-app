@@ -75,7 +75,7 @@ def test_editor_save_stale_conflict_trash_and_restore(page, stack) -> None:
     external = "# Garden Studio\n\nChanged on disk by another editor.\n"
     readme.write_text(external, encoding="utf-8")
     save_current_file(page, "# Garden Studio\n\nStale overwrite attempt.\n")
-    editor = page.locator('textarea[aria-label="File content"]')
+    editor = page.locator('textarea[aria-label="File content"]:visible')
     expect(editor).to_have_count(1, timeout=10_000)
     expect(editor).to_have_value(external)
     assert readme.read_text(encoding="utf-8") == external
