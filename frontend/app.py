@@ -9,6 +9,9 @@ import streamlit as st
 
 LOOPBACK_IP = ".".join(["127", "0", "0", "1"])
 API_BASE = os.getenv("SB_API_BASE", f"http://{LOOPBACK_IP}:8000").rstrip("/")
+# Full Apple Notes exports can take several minutes (MCP timeout is 900s by
+# default plus embedding time), so Refresh Notes must not use the 60s default.
+API_NOTES_REFRESH_TIMEOUT_SECONDS = 1200.0
 
 st.set_page_config(page_title="Second Brain", layout="wide")
 
@@ -29,12 +32,16 @@ def api_get(path: str, params: dict | None = None) -> httpx2.Response:
         trust_env=False,
     )
 
-def api_post(path: str, payload: dict) -> httpx2.Response:
+def api_post(
+    path: str,
+    payload: dict,
+    timeout: float = 60.0,
+) -> httpx2.Response:
     return httpx2.post(
         f"{API_BASE}{path}",
         json=payload,
         headers=auth_headers(),
-        timeout=60.0,
+        timeout=timeout,
         trust_env=False,
     )
 
@@ -1350,7 +1357,11 @@ with tab_notes:
 
         if st.button("Refresh Notes", key="refresh_notes", type="primary"):
             with st.spinner("Syncing Apple Notes into local mirror..."):
-                refresh_resp = api_post("/api/notes/refresh", {})
+                refresh_resp = api_post(
+                    "/api/notes/refresh",
+                    {},
+                    timeout=API_NOTES_REFRESH_TIMEOUT_SECONDS,
+                )
             if refresh_resp.status_code == 200:
                 refresh_data = refresh_resp.json()
                 if refresh_data.get("status") == "disabled":

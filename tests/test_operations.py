@@ -102,3 +102,11 @@ def test_operations_scripts_are_executable_and_valid() -> None:
     assert "__PYTHON__" in install_text
     assert "__LOG_DIR__" in install_text
     assert "launchctl bootstrap" in install_text
+
+
+def test_frontend_notes_refresh_timeout_exceeds_backend_sync_time() -> None:
+    frontend_text = (ROOT / "frontend" / "app.py").read_text(encoding="utf-8")
+    assert "API_NOTES_REFRESH_TIMEOUT_SECONDS = 1200.0" in frontend_text
+    assert '"/api/notes/refresh"' in frontend_text
+    refresh_call = frontend_text.split('"/api/notes/refresh"', 1)[1].split(")", 1)[0]
+    assert "timeout=API_NOTES_REFRESH_TIMEOUT_SECONDS" in refresh_call
