@@ -17,22 +17,38 @@ COLLECTION_NAME = "second_brain_chunks"
 
 EmbedFn = Callable[[list[str]], list[list[float]]]
 
+OLLAMA_EMBED_BATCH_SIZE = 64
+
+
 def embed_texts_ollama(
     texts: list[str],
     model: str | None = None,
 ) -> list[list[float]]:
-    """Generate local embeddings via Ollama's /api/embed endpoint."""
+    """Generate local embeddings via Ollama's /api/embed endpoint.
+
+    Ollama rejects very large single embed requests (HTTP 400 from its
+    tokenizer), so send bounded batches and concatenate the results in order.
+    """
     if not texts:
         return []
     model = model or get_embed_model()
+    embeddings: list[list[float]] = []
     with httpx2.Client(timeout=60.0, trust_env=False) as client:
-        response = client.post(
-            f"{get_ollama_base_url()}/api/embed",
-            json={"model": model, "input": texts},
-        )
-        response.raise_for_status()
-        data = response.json()
-    return data["embeddings"]
+        for start in range(0, len(texts), OLLAMA_EMBED_BATCH_SIZE):
+            batch = texts[start : start + OLLAMA_EMBED_BATCH_SIZE]
+            response = client.post(
+                f"{get_ollama_base_url()}/api/embed",
+                json={"model": model, "input": batch},
+            )
+            response.raise_for_status()
+            data = response.json()
+            batch_embeddings = data["embeddings"]
+            if len(batch_embeddings) != len(batch):
+                raise RuntimeError(
+                    "Ollama embed returned an unexpected number of vectors."
+                )
+            embeddings.extend(batch_embeddings)
+    return embeddings
 
 def _point_id(project_rel_path: str, file_rel_path: str, chunk_index: int) -> str:
     key = f"{project_rel_path}:{file_rel_path}:{chunk_index}"
