@@ -1,7 +1,16 @@
 from pathlib import Path
+
+import pytest
+
+from backend import vector_index
 from backend.files import trash_project_file, write_project_file
 from backend.projects import create_project
-from backend.vector_index import search_vector_chunks, sync_vector_index
+from backend.vector_index import (
+    OLLAMA_EMBED_BATCH_SIZE,
+    embed_texts_ollama,
+    search_vector_chunks,
+    sync_vector_index,
+)
 
 def _toy_semantic_embed(texts: list[str]) -> list[list[float]]:
     """
@@ -87,3 +96,50 @@ def test_qdrant_local_sync_semantic_search_and_trash_cleanup(tmp_path: Path) -> 
         embed_fn=_toy_semantic_embed,
     )
     assert all(h["project_rel_path"] != "2026/pensions" for h in after_trash)
+
+
+def test_embed_texts_ollama_batches_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    batches: list[list[str]] = []
+
+    class FakeResponse:
+        def __init__(self, texts: list[str]) -> None:
+            self._texts = texts
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "embeddings": [
+                    [float(len(text)), float(index)]
+                    for index, text in enumerate(self._texts)
+                ]
+            }
+
+    class FakeClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def __enter__(self) -> "FakeClient":
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def post(self, _url: str, json: dict) -> FakeResponse:
+            batches.append(list(json["input"]))
+            return FakeResponse(json["input"])
+
+    monkeypatch.setattr(vector_index.httpx2, "Client", FakeClient)
+    texts = [f"text-{index}" for index in range(OLLAMA_EMBED_BATCH_SIZE * 2 + 5)]
+
+    embeddings = embed_texts_ollama(texts, model="test-model")
+
+    assert [len(batch) for batch in batches] == [
+        OLLAMA_EMBED_BATCH_SIZE,
+        OLLAMA_EMBED_BATCH_SIZE,
+        5,
+    ]
+    assert [text for batch in batches for text in batch] == texts
+    assert len(embeddings) == len(texts)
+    assert embeddings[0] == [float(len("text-0")), 0.0]
