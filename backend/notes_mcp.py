@@ -334,6 +334,10 @@ def notes_get(note_id: str, client: NotesMCPClient | None = None) -> dict[str, A
     return (client or get_notes_client()).call_tool("get_note", {"note_id": note_id})
 
 
+def notes_get_raw(note_id: str, client: NotesMCPClient | None = None) -> dict[str, Any]:
+    return (client or get_notes_client()).call_tool("get_note_raw", {"note_id": note_id})
+
+
 def notes_create(
     account: str,
     folder: str,
@@ -369,6 +373,23 @@ def notes_update(
 
 def notes_delete(note_id: str, client: NotesMCPClient | None = None) -> dict[str, Any]:
     return (client or get_notes_client()).call_tool("delete_note", {"note_id": note_id})
+
+
+def notes_replace_html(
+    note_id: str,
+    html_body: str,
+    *,
+    expected_attachment_count: int,
+    client: NotesMCPClient | None = None,
+) -> dict[str, Any]:
+    return (client or get_notes_client()).call_tool(
+        "replace_note_html",
+        {
+            "note_id": note_id,
+            "html_body": html_body,
+            "expected_attachment_count": int(expected_attachment_count),
+        },
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

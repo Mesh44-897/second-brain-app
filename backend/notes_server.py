@@ -5,10 +5,12 @@ MCP over newline-delimited JSON-RPC 2.0 and exposes typed Apple Notes tools:
 
 - ``status``: accounts/folders and note counts (read-only)
 - ``export_notes``: all accounts/folders/notes for mirror sync (read-only)
-- ``get_note``: fetch one live note (read-only)
-- ``create_note`` / ``update_note`` / ``delete_note`` (approval-gated writes;
-  delete moves to Recently Deleted or a Second Brain Trash folder, never
-  permanently deletes)
+- ``get_note``: fetch one live note with inline base64 stripped (read-only)
+- ``get_note_raw``: fetch one live note including raw attachment markup for
+  local attachment-safe edit planning (never sent to the browser)
+- ``create_note`` / ``update_note`` / ``replace_note_html`` / ``delete_note``
+  (approval-gated writes; delete moves to Recently Deleted or a Second Brain
+  Trash folder, never permanently deletes)
 
 All AppleScript receives dynamic values through ``argv`` (never string
 interpolation) to avoid script injection. Note bodies are stripped of inline
@@ -56,6 +58,16 @@ TOOLS = [
         },
     },
     {
+        "name": "get_note_raw",
+        "description": "Fetch one live note including raw attachment HTML for local server-side safe edits.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"note_id": {"type": "string"}},
+            "required": ["note_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "create_note",
         "description": "Create a note in an existing account/folder.",
         "inputSchema": {
@@ -82,6 +94,20 @@ TOOLS = [
                 "content": {"type": "string"},
             },
             "required": ["note_id", "title", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "replace_note_html",
+        "description": "Replace a note body with server-verified raw HTML while preserving its attachment count.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note_id": {"type": "string"},
+                "html_body": {"type": "string"},
+                "expected_attachment_count": {"type": "integer"},
+            },
+            "required": ["note_id", "html_body", "expected_attachment_count"],
             "additionalProperties": False,
         },
     },
@@ -152,6 +178,7 @@ end attachmentRecords
 EXPORT_SCRIPT = _applescript_header() + """
 property pSeenNoteIds : "|"
 property pLockedIds : "|"
+property pSeenFolderIds : "|"
 
 on bulkAttachmentRecords(noteRef, noteId)
     set outText to ""
@@ -199,145 +226,160 @@ on bulkAttachmentRecords(noteRef, noteId)
     return outText
 end bulkAttachmentRecords
 
-on processFolder(f, folderName, folderId, acctName, acctId, fileRef)
+on processFolderHierarchy(f, folderName, folderId, parentId, acctName, acctId, fileRef)
     tell application "Notes"
+        set folderMarker to "|" & acctId & "|" & folderId & "|"
+        if pSeenFolderIds contains folderMarker then return
+        set pSeenFolderIds to pSeenFolderIds & folderMarker
+        -- Prefer Notes' own container relationship so flat account folder
+        -- listings and recursive listings always produce the same parent.
+        try
+            set containerId to my cleanText(id of (container of f))
+            if containerId is not "" then set parentId to containerId
+        end try
         set noteRefs to notes of f
         set noteCount to count of noteRefs
-        if noteCount is 0 then
-            write ("F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & "0" & RS) to fileRef as «class utf8»
-            return
-        end if
-        -- Notes' password-protected property is reliably available only
-        -- through a whose-filter; direct property access fails -1700.
-        try
-            repeat with lockedNote in (notes of f whose password protected is true)
-                set lockedId to my cleanText(id of lockedNote)
-                if pLockedIds does not contain ("|" & lockedId & "|") then
-                    set pLockedIds to pLockedIds & lockedId & "|"
-                end if
-            end repeat
-        end try
-        -- Fetch list properties in bulk (one AppleEvent per property per
-        -- folder) instead of per note; per-note events made large libraries
-        -- exceed the MCP timeout.
-        set ids to {}
-        set names to {}
-        set cdates to {}
-        set mdates to {}
-        set shs to {}
-        set attLists to {}
-        set plains to {}
-        try
-            set ids to id of every note of f
-        end try
-        try
-            set names to name of every note of f
-        end try
-        try
-            set cdates to creation date of every note of f
-        end try
-        try
-            set mdates to modification date of every note of f
-        end try
-        try
-            set shs to shared of every note of f
-        end try
-        try
-            set attLists to attachments of every note of f
-        end try
-        try
-            set plains to plaintext of every note of f
-        end try
-        set writtenCount to 0
-        repeat with idx from 1 to noteCount
-            set noteId to my cleanText(item idx of ids)
-            if noteId is not "" then
-                set marker to "|" & noteId & "|"
-                if pSeenNoteIds does not contain marker then
-                    set pSeenNoteIds to pSeenNoteIds & marker
-                    set writtenCount to writtenCount + 1
-                    set noteError to ""
-                    set noteTitle to ""
-                    try
-                        if (count of names) >= idx then set noteTitle to my cleanText(item idx of names)
-                    end try
-                    if noteTitle is "" then
+        -- Write the folder record first so empty folders and parent chains are
+        -- always present, including folders with no direct notes.
+        write ("F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & parentId & FS & (noteCount as text) & RS) to fileRef as «class utf8»
+        if noteCount > 0 then
+            -- Notes' password-protected property is reliably available only
+            -- through a whose-filter; direct property access fails -1700.
+            try
+                repeat with lockedNote in (notes of f whose password protected is true)
+                    set lockedId to my cleanText(id of lockedNote)
+                    if pLockedIds does not contain ("|" & lockedId & "|") then
+                        set pLockedIds to pLockedIds & lockedId & "|"
+                    end if
+                end repeat
+            end try
+            -- Fetch list properties in bulk (one AppleEvent per property per
+            -- folder) instead of per note; per-note events made large libraries
+            -- exceed the MCP timeout.
+            set ids to {}
+            set names to {}
+            set cdates to {}
+            set mdates to {}
+            set shs to {}
+            set attLists to {}
+            set plains to {}
+            try
+                set ids to id of every note of f
+            end try
+            try
+                set names to name of every note of f
+            end try
+            try
+                set cdates to creation date of every note of f
+            end try
+            try
+                set mdates to modification date of every note of f
+            end try
+            try
+                set shs to shared of every note of f
+            end try
+            try
+                set attLists to attachments of every note of f
+            end try
+            try
+                set plains to plaintext of every note of f
+            end try
+            repeat with idx from 1 to noteCount
+                set noteId to my cleanText(item idx of ids)
+                if noteId is not "" then
+                    set marker to "|" & noteId & "|"
+                    if pSeenNoteIds does not contain marker then
+                        set pSeenNoteIds to pSeenNoteIds & marker
+                        set noteError to ""
+                        set noteTitle to ""
                         try
-                            set noteTitle to my cleanText(name of (item idx of noteRefs))
+                            if (count of names) >= idx then set noteTitle to my cleanText(item idx of names)
                         end try
-                    end if
-                    set createdText to ""
-                    try
-                        if (count of cdates) >= idx then
-                            set d to item idx of cdates
-                            set createdText to my cleanText((d as «class isot» as string))
-                        end if
-                    end try
-                    set modifiedText to ""
-                    try
-                        if (count of mdates) >= idx then
-                            set d to item idx of mdates
-                            set modifiedText to my cleanText((d as «class isot» as string))
-                        end if
-                    end try
-                    set isProtected to false
-                    set isProtectedText to "false"
-                    if pLockedIds contains ("|" & noteId & "|") then
-                        set isProtected to true
-                        set isProtectedText to "true"
-                    end if
-                    set isSharedText to "false"
-                    try
-                        if (count of shs) >= idx then
-                            if ((item idx of shs) as boolean) then set isSharedText to "true"
-                        end if
-                    end try
-                    set atts to {}
-                    try
-                        if (count of attLists) >= idx then
-                            set atts to item idx of attLists
-                        end if
-                    end try
-                    if class of atts is not list then set atts to {}
-                    set attCount to count of atts
-                    set bodyValue to ""
-                    set plainValue to ""
-                    if not isProtected then
-                        -- Avoid dragging inline base64 images over AppleScript
-                        -- events. Notes with attachments stay flagged and
-                        -- searchable through their plaintext; only small
-                        -- attachment-free notes need the full HTML body.
-                        if attCount is 0 then
+                        if noteTitle is "" then
                             try
-                                set bodyValue to my cleanText(body of (item idx of noteRefs))
-                            on error errMsg number errNum
-                                set noteError to noteError & " body read error " & errNum & ": " & errMsg
+                                set noteTitle to my cleanText(name of (item idx of noteRefs))
                             end try
                         end if
+                        set createdText to ""
                         try
-                            if (count of plains) >= idx then
-                                set plainValue to my cleanText(item idx of plains)
-                            else
-                                set plainValue to my cleanText(plaintext of (item idx of noteRefs))
+                            if (count of cdates) >= idx then
+                                set d to item idx of cdates
+                                set createdText to my cleanText((d as «class isot» as string))
                             end if
-                        on error errMsg number errNum
-                            set noteError to noteError & " plain read error " & errNum & ": " & errMsg
                         end try
-                    end if
-                    write ("N" & FS & noteId & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & noteTitle & FS & createdText & FS & modifiedText & FS & isProtectedText & FS & isSharedText & FS & bodyValue & FS & plainValue & FS & noteError & RS) to fileRef as «class utf8»
-                    if attCount > 0 then
+                        set modifiedText to ""
                         try
-                            write (my bulkAttachmentRecords(item idx of noteRefs, noteId)) to fileRef as «class utf8»
-                        on error errMsg number errNum
-                            write ("E" & FS & noteId & FS & ("attachment metadata error " & errNum & ": " & errMsg) & RS) to fileRef as «class utf8»
+                            if (count of mdates) >= idx then
+                                set d to item idx of mdates
+                                set modifiedText to my cleanText((d as «class isot» as string))
+                            end if
                         end try
+                        set isProtected to false
+                        set isProtectedText to "false"
+                        if pLockedIds contains ("|" & noteId & "|") then
+                            set isProtected to true
+                            set isProtectedText to "true"
+                        end if
+                        set isSharedText to "false"
+                        try
+                            if (count of shs) >= idx then
+                                if ((item idx of shs) as boolean) then set isSharedText to "true"
+                            end if
+                        end try
+                        set atts to {}
+                        try
+                            if (count of attLists) >= idx then
+                                set atts to item idx of attLists
+                            end if
+                        end try
+                        if class of atts is not list then set atts to {}
+                        set attCount to count of atts
+                        set bodyValue to ""
+                        set plainValue to ""
+                        if not isProtected then
+                            -- Avoid dragging inline base64 images over AppleScript
+                            -- events. Notes with attachments stay flagged and
+                            -- searchable through their plaintext; only small
+                            -- attachment-free notes need the full HTML body.
+                            if attCount is 0 then
+                                try
+                                    set bodyValue to my cleanText(body of (item idx of noteRefs))
+                                on error errMsg number errNum
+                                    set noteError to noteError & " body read error " & errNum & ": " & errMsg
+                                end try
+                            end if
+                            try
+                                if (count of plains) >= idx then
+                                    set plainValue to my cleanText(item idx of plains)
+                                else
+                                    set plainValue to my cleanText(plaintext of (item idx of noteRefs))
+                                end if
+                            on error errMsg number errNum
+                                set noteError to noteError & " plain read error " & errNum & ": " & errMsg
+                            end try
+                        end if
+                        write ("N" & FS & noteId & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & noteTitle & FS & createdText & FS & modifiedText & FS & isProtectedText & FS & isSharedText & FS & bodyValue & FS & plainValue & FS & noteError & RS) to fileRef as «class utf8»
+                        if attCount > 0 then
+                            try
+                                write (my bulkAttachmentRecords(item idx of noteRefs, noteId)) to fileRef as «class utf8»
+                            on error errMsg number errNum
+                                write ("E" & FS & noteId & FS & ("attachment metadata error " & errNum & ": " & errMsg) & RS) to fileRef as «class utf8»
+                            end try
+                        end if
                     end if
                 end if
-            end if
-        end repeat
-        write ("F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & (writtenCount as text) & RS) to fileRef as «class utf8»
+            end repeat
+        end if
+        set subFolders to folders of f
+        if (count of subFolders) > 0 then
+            repeat with childFolder in subFolders
+                set childName to my cleanText(name of childFolder)
+                set childId to my cleanText(id of childFolder)
+                my processFolderHierarchy(childFolder, childName, childId, folderId, acctName, acctId, fileRef)
+            end repeat
+        end if
     end tell
-end processFolder
+end processFolderHierarchy
 
 on run argv
     set outPath to item 1 of argv
@@ -345,6 +387,7 @@ on run argv
     set eof fileRef to 0
     set pSeenNoteIds to "|"
     set pLockedIds to "|"
+    set pSeenFolderIds to "|"
     with timeout of 7200 seconds
         tell application "Notes"
             repeat with acct in accounts
@@ -358,7 +401,7 @@ on run argv
                 repeat with f in folders of acct
                     set folderName to my cleanText(name of f)
                     set folderId to my cleanText(id of f)
-                    my processFolder(f, folderName, folderId, acctName, acctId, fileRef)
+                    my processFolderHierarchy(f, folderName, folderId, acctId, acctName, acctId, fileRef)
                 end repeat
             end repeat
         end tell
@@ -369,8 +412,39 @@ end run
 """
 
 STATUS_SCRIPT = _applescript_header() + """
+property pSeenFolderIds : "|"
+
+on statusFolders(folderList, acctName, acctId, parentId)
+    set outText to ""
+    tell application "Notes"
+        repeat with f in folderList
+            set folderName to my cleanText(name of f)
+            set folderId to my cleanText(id of f)
+            set folderMarker to "|" & acctId & "|" & folderId & "|"
+            if pSeenFolderIds does not contain folderMarker then
+                set pSeenFolderIds to pSeenFolderIds & folderMarker
+                try
+                    set containerId to my cleanText(id of (container of f))
+                    if containerId is not "" then set parentId to containerId
+                end try
+                set fNoteCount to 0
+                try
+                    set fNoteCount to count of notes of f
+                end try
+                set outText to outText & "F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & parentId & FS & (fNoteCount as text) & RS
+                set subFolders to folders of f
+                if (count of subFolders) > 0 then
+                    set outText to outText & my statusFolders(subFolders, acctName, acctId, folderId)
+                end if
+            end if
+        end repeat
+    end tell
+    return outText
+end statusFolders
+
 on run argv
     set outText to ""
+    set pSeenFolderIds to "|"
     with timeout of 600 seconds
         tell application "Notes"
             repeat with acct in accounts
@@ -381,15 +455,7 @@ on run argv
             repeat with acct in accounts
                 set acctName to my cleanText(name of acct)
                 set acctId to my cleanText(id of acct)
-                repeat with f in folders of acct
-                    set folderName to my cleanText(name of f)
-                    set folderId to my cleanText(id of f)
-                    set fNoteCount to 0
-                    try
-                        set fNoteCount to count of notes of f
-                    end try
-                    set outText to outText & "F" & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & (fNoteCount as text) & RS
-                end repeat
+                set outText to outText & my statusFolders(folders of acct, acctName, acctId, acctId)
             end repeat
         end tell
     end timeout
@@ -452,6 +518,10 @@ on searchFolders(folderList, acctName, acctId, targetId, fileRef)
                     return true
                 end if
             end repeat
+            set subFolders to folders of f
+            if (count of subFolders) > 0 then
+                if my searchFolders(subFolders, acctName, acctId, targetId, fileRef) then return true
+            end if
         end repeat
     end tell
     return false
@@ -599,6 +669,64 @@ end run
 """
 
 
+REPLACE_NOTE_HTML_SCRIPT = """
+on cleanText(theValue)
+    if theValue is missing value then return ""
+    try
+        return theValue as text
+    on error
+        return ""
+    end try
+end cleanText
+
+on replaceInFolders(folderList, targetId, htmlBody, expectedAttCount)
+    tell application "Notes"
+        repeat with f in folderList
+            repeat with n in notes of f
+                try
+                    set nId to my cleanText(id of n)
+                on error
+                    set nId to ""
+                end try
+                if nId is targetId then
+                    if (password protected of n) is true then error "Locked Apple Notes cannot be edited by automation."
+                    set liveAttCount to count of attachments of n
+                    if (liveAttCount as integer) is not (expectedAttCount as integer) then
+                        error "Apple Note attachment count changed before body replacement."
+                    end if
+                    set body of n to htmlBody
+                    return "UPDATED"
+                end if
+            end repeat
+            set subFolders to folders of f
+            if (count of subFolders) > 0 then
+                set subResult to my replaceInFolders(subFolders, targetId, htmlBody, expectedAttCount)
+                if subResult is "UPDATED" then return subResult
+            end if
+        end repeat
+    end tell
+    return "MISSING"
+end replaceInFolders
+
+on run argv
+    set targetId to item 1 of argv
+    set htmlPath to item 2 of argv
+    set expectedAttCount to item 3 of argv
+    set htmlBody to read (POSIX file htmlPath) as «class utf8»
+    set resultText to "MISSING"
+    with timeout of 600 seconds
+        tell application "Notes"
+            repeat with acct in accounts
+                set resultText to my replaceInFolders(folders of acct, targetId, htmlBody, expectedAttCount)
+                if resultText is "UPDATED" then exit repeat
+            end repeat
+        end tell
+    end timeout
+    return resultText
+end run
+"""
+
+
 DELETE_NOTE_SCRIPT = """
 property RS : (ASCII character 30)
 property FS : (ASCII character 31)
@@ -733,7 +861,7 @@ def _strip_data_urls(body: str) -> str:
     )
 
 
-def _parse_records(raw: str) -> dict[str, Any]:
+def _parse_records(raw: str, *, strip_data_urls: bool = True) -> dict[str, Any]:
     accounts: list[dict[str, Any]] = []
     folders: list[dict[str, Any]] = []
     notes: list[dict[str, Any]] = []
@@ -749,8 +877,15 @@ def _parse_records(raw: str) -> dict[str, Any]:
         if kind == "A" and len(fields) >= 3:
             accounts.append({"name": fields[1], "id": fields[2]})
         elif kind == "F" and len(fields) >= 6:
+            if len(fields) >= 7:
+                parent_id = fields[5]
+                count_raw = fields[6]
+            else:
+                # Backward compatibility for older flat AppleScript records.
+                parent_id = fields[2]
+                count_raw = fields[5]
             try:
-                count = int(fields[5])
+                count = int(count_raw)
             except ValueError:
                 count = 0
             folders.append(
@@ -761,6 +896,7 @@ def _parse_records(raw: str) -> dict[str, Any]:
                     "folder": fields[3],
                     "id": fields[4],
                     "folder_id": fields[4],
+                    "parent_id": parent_id,
                     "note_count": count,
                 }
             )
@@ -789,7 +925,9 @@ def _parse_records(raw: str) -> dict[str, Any]:
                     "modified": fields[8],
                     "password_protected": fields[9].strip().lower() == "true",
                     "shared": fields[10].strip().lower() == "true",
-                    "body_html": _strip_data_urls(raw_body),
+                    "body_html": (
+                        _strip_data_urls(raw_body) if strip_data_urls else raw_body
+                    ),
                     "plaintext": fields[12],
                     "attachments": attachments,
                     "body_has_attachment_markup": body_has_attachment_markup,
@@ -825,8 +963,8 @@ def _parse_records(raw: str) -> dict[str, Any]:
     }
 
 
-def _parse_single(raw: str) -> dict[str, Any]:
-    parsed = _parse_records(raw)
+def _parse_single(raw: str, *, strip_data_urls: bool = True) -> dict[str, Any]:
+    parsed = _parse_records(raw, strip_data_urls=strip_data_urls)
     if not parsed["notes"]:
         raise RuntimeError("Apple Note not found.")
     return parsed
@@ -918,6 +1056,26 @@ def tool_get_note(arguments: dict[str, Any]) -> dict[str, Any]:
     return {"note": parsed["notes"][0]}
 
 
+def tool_get_note_raw(arguments: dict[str, Any]) -> dict[str, Any]:
+    note_id = str(arguments.get("note_id") or "").strip()
+    if not note_id:
+        raise ValueError("note_id is required.")
+    fd, out_path = tempfile.mkstemp(prefix="sb-notes-get-raw-", suffix=".txt")
+    os.close(fd)
+    try:
+        status = _run_applescript(GET_NOTE_SCRIPT, [note_id, out_path])
+        if status != "FOUND":
+            raise RuntimeError("Apple Note not found.")
+        raw = Path(out_path).read_text(encoding="utf-8", errors="replace")
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+    parsed = _parse_single(raw, strip_data_urls=False)
+    return {"note": parsed["notes"][0]}
+
+
 def _content_to_html(title: str, content: str) -> str:
     escaped_title = html.escape(title.strip(), quote=False)
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
@@ -962,6 +1120,41 @@ def tool_update_note(arguments: dict[str, Any]) -> dict[str, Any]:
     return {"id": note_id, "title": title}
 
 
+def tool_replace_note_html(arguments: dict[str, Any]) -> dict[str, Any]:
+    note_id = str(arguments.get("note_id") or "").strip()
+    html_body = str(arguments.get("html_body") or "")
+    expected = arguments.get("expected_attachment_count")
+    if not note_id:
+        raise ValueError("note_id is required.")
+    if not html_body:
+        raise ValueError("html_body is required.")
+    try:
+        expected_count = int(expected)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("expected_attachment_count is required.") from exc
+    if expected_count < 0:
+        raise ValueError("expected_attachment_count cannot be negative.")
+    # Attachment bodies include inline base64 and can be far larger than the
+    # macOS per-argument/ARG_MAX limits, so hand the HTML over via a private
+    # temporary UTF-8 file that AppleScript reads directly.
+    fd, html_path = tempfile.mkstemp(prefix="sb-notes-body-", suffix=".html")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(html_body)
+        result = _run_applescript(
+            REPLACE_NOTE_HTML_SCRIPT,
+            [note_id, html_path, str(expected_count)],
+        ).strip()
+    finally:
+        try:
+            os.unlink(html_path)
+        except OSError:
+            pass
+    if result != "UPDATED":
+        raise RuntimeError("Apple Note not found.")
+    return {"id": note_id, "expected_attachment_count": expected_count}
+
+
 def tool_delete_note(arguments: dict[str, Any]) -> dict[str, Any]:
     note_id = str(arguments.get("note_id") or "").strip()
     if not note_id:
@@ -979,10 +1172,14 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return tool_export_notes()
     if name == "get_note":
         return tool_get_note(arguments)
+    if name == "get_note_raw":
+        return tool_get_note_raw(arguments)
     if name == "create_note":
         return tool_create_note(arguments)
     if name == "update_note":
         return tool_update_note(arguments)
+    if name == "replace_note_html":
+        return tool_replace_note_html(arguments)
     if name == "delete_note":
         return tool_delete_note(arguments)
     raise ValueError(f"Unknown tool: {name}")

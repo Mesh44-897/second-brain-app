@@ -141,6 +141,50 @@ def response_error_detail(resp: httpx2.Response, fallback: str) -> str:
             return stripped
     return fallback
 
+NOTES_HIDDEN_FOLDERS = {"recently deleted", "second brain trash"}
+
+
+def notes_account_key(account: dict) -> str:
+    return str(account.get("id") or account.get("name") or "")
+
+
+def notes_folder_visible(folder: dict) -> bool:
+    return str(folder.get("name") or "").strip().casefold() not in NOTES_HIDDEN_FOLDERS
+
+
+def notes_folder_key(acct_key: str, folder_id: str) -> str:
+    return f"folder:{acct_key}:{folder_id}"
+
+
+def notes_account_tree_key(acct_key: str) -> str:
+    return f"account:{acct_key}"
+
+
+def notes_folder_chain_keys(
+    acct_key: str,
+    folder_id: str,
+    folders: list[dict],
+) -> set[str]:
+    by_id = {
+        str(folder.get("id") or folder.get("folder_id") or ""): folder
+        for folder in folders
+        if notes_folder_visible(folder)
+        and notes_account_key(
+            {"id": folder.get("account_id"), "name": folder.get("account")}
+        )
+        == acct_key
+    }
+    keys = {notes_account_tree_key(acct_key)}
+    seen: set[str] = set()
+    current = folder_id
+    while current and current in by_id and current not in seen:
+        seen.add(current)
+        keys.add(notes_folder_key(acct_key, current))
+        parent_id = str(by_id[current].get("parent_id") or "")
+        current = parent_id if parent_id in by_id else ""
+    return keys
+
+
 TAB_IDS = ("files", "dump", "chat", "approvals", "notes", "trash", "backups")
 
 WORKSPACE_TAB_CSS = """
@@ -246,6 +290,13 @@ for key, default in (
     ("chat_attach_nonce", 0),
     ("chat_pending_attachments", None),
     ("pending_editor_insert", None),
+    ("notes_selected_account_id", ""),
+    ("notes_selected_account_name", ""),
+    ("notes_selected_folder_id", ""),
+    ("notes_selected_note_id", ""),
+    ("notes_tree_expanded", []),
+    ("notes_attachment_view_cache", {}),
+    ("notes_create_default_for", ""),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
@@ -1030,8 +1081,9 @@ with tab_chat:
             for src in st.session_state.last_note_sources:
                 modes = "+".join(src["matched_by"])
                 attachment_note = " - has attachments" if src.get("has_attachments") else ""
+                src_folder_path = src.get("folder_path") or f"/{src.get('folder', '')}"
                 st.write(
-                    f"- Apple Notes / {src['account']} / {src['folder']} / "
+                    f"- Apple Notes / {src['account']} · {src_folder_path} / "
                     f"{src['title']} (matched by **{modes}**, RRF `{src['rrf_score']}`"
                     f"{attachment_note})"
                 )
@@ -1258,6 +1310,8 @@ with tab_approvals:
         }.get(action, "Apple Notes Write")
         if action == "update" and item.get("mode") == "append":
             action_label = "Append to Apple Note"
+        if action == "update" and item.get("mode") == "attachment_text":
+            action_label = "Edit Apple Note Text (Attachments Fixed)"
         with st.container(border=True):
             st.markdown(f"**Action:** {action_label}")
             st.markdown(f"**Target:** `{item['target_display']}`")
@@ -1268,7 +1322,32 @@ with tab_approvals:
                 st.caption(
                     f"Title: {item.get('title') or item.get('original_title') or ''}"
                 )
-                if item.get("mode") == "append":
+                if item.get("mode") == "attachment_text":
+                    attachment_labels = ", ".join(
+                        str(att.get("label") or "[Attachment]")
+                        for att in (item.get("attachments") or [])
+                    )
+                    st.caption(
+                        "Attachment-safe edit: only text segments change. Existing "
+                        "attachments stay in their original positions."
+                    )
+                    st.markdown(
+                        f"**Attachments unchanged and fixed in position "
+                        f"({int(item.get('attachment_count') or 0)}):** "
+                        f"{attachment_labels or 'none'}"
+                    )
+                    st.markdown("**Text before:**")
+                    st.code(item.get("text_before") or "", language="text")
+                    st.markdown("**Text after:**")
+                    st.code(item.get("final_content") or "", language="text")
+                    st.caption(
+                        "Approval re-checks the live note, refuses newer edits or "
+                        "attachment changes, saves a verified local snapshot, writes "
+                        "only the edited text, then verifies every attachment and text "
+                        "segment. If verification fails, it attempts restore from the "
+                        "snapshot and blocks replay."
+                    )
+                elif item.get("mode") == "append":
                     st.caption(
                         "Append mode: keeps the current note body and adds the "
                         "following text after it."
@@ -1407,215 +1486,633 @@ with tab_notes:
 
         accounts = notes_status.get("accounts", [])
         folders = notes_status.get("folders", [])
-        if accounts:
-            st.markdown(
-                "**Accounts:** "
-                + ", ".join(str(acct.get("name", "")) for acct in accounts)
-            )
-        if folders:
-            with st.expander(f"Folders ({len(folders)})", expanded=False):
-                for folder in folders:
-                    st.write(
-                        f"- {folder.get('account', '')} / {folder.get('name', '')} "
-                        f"({folder.get('note_count', 0)} notes)"
-                    )
+        visible_folders = [folder for folder in folders if notes_folder_visible(folder)]
+
+        accounts_by_key: dict[str, dict] = {}
+        for acct in accounts:
+            acct_key = notes_account_key(acct)
+            if acct_key:
+                accounts_by_key[acct_key] = acct
+        folders_by_account: dict[str, list[dict]] = {}
+        for folder in visible_folders:
+            acct_key = str(folder.get("account_id") or folder.get("account") or "")
+            if not acct_key:
+                continue
+            folders_by_account.setdefault(acct_key, []).append(folder)
+            if acct_key not in accounts_by_key:
+                accounts_by_key[acct_key] = {
+                    "id": str(folder.get("account_id") or ""),
+                    "name": str(folder.get("account") or ""),
+                }
+
+        folder_options = {
+            f"{folder.get('account', '')} · {folder.get('path') or '/' + str(folder.get('name') or '')}": folder
+            for folder in visible_folders
+        }
+
         errors = notes_status.get("errors") or []
         if errors:
             with st.expander(f"Sync errors ({len(errors)})", expanded=False):
                 for err in errors:
                     st.write(f"- {err.get('error', str(err))}")
 
-        st.divider()
-        st.markdown("### Recent Apple Notes (read-only)")
-        recent_resp = api_get("/api/notes/recent", params={"limit": 20})
-        recent_items = (
-            recent_resp.json().get("notes", []) if recent_resp.status_code == 200 else []
-        )
-        if recent_resp.status_code != 200:
-            st.warning(
-                response_error_detail(recent_resp, "Could not load recent Apple Notes.")
-            )
-        elif not recent_items:
-            st.caption("No Apple Notes indexed yet. Use Refresh Notes after syncing.")
+        if not accounts_by_key:
+            st.caption("Refresh Apple Notes to load accounts and folders.")
         else:
-            for note in recent_items:
-                with st.container(border=True):
-                    flags = " - has attachments" if note.get("has_attachments") else ""
-                    st.markdown(f"**{note.get('title') or '(untitled)'}**{flags}")
+            account_keys = list(accounts_by_key.keys())
+            selected_acct_key = str(
+                st.session_state.get("notes_selected_account_id") or ""
+            )
+            if selected_acct_key not in accounts_by_key:
+                selected_acct_key = account_keys[0]
+                st.session_state.notes_selected_account_id = selected_acct_key
+                st.session_state.notes_selected_account_name = str(
+                    accounts_by_key[selected_acct_key].get("name") or ""
+                )
+                st.session_state.notes_selected_folder_id = ""
+                st.session_state.notes_selected_note_id = ""
+
+            selected_folder_id = str(
+                st.session_state.get("notes_selected_folder_id") or ""
+            )
+            selected_folder = next(
+                (
+                    folder
+                    for folder in folders_by_account.get(selected_acct_key, [])
+                    if str(folder.get("id") or folder.get("folder_id") or "")
+                    == selected_folder_id
+                ),
+                None,
+            )
+            if selected_folder_id and selected_folder is None:
+                selected_folder_id = ""
+                st.session_state.notes_selected_folder_id = ""
+
+            if st.session_state.get("notes_tree_expanded") is None:
+                st.session_state.notes_tree_expanded = []
+            expanded = set(st.session_state.get("notes_tree_expanded") or [])
+            if not expanded:
+                expanded = {notes_account_tree_key(selected_acct_key)}
+                st.session_state.notes_tree_expanded = sorted(expanded)
+
+            children_by_parent: dict[str, dict[str, list[dict]]] = {}
+            for acct_key, acct_folders in folders_by_account.items():
+                ids = {
+                    str(folder.get("id") or folder.get("folder_id") or "")
+                    for folder in acct_folders
+                }
+                mapping: dict[str, list[dict]] = {}
+                for folder in acct_folders:
+                    fid = str(folder.get("id") or folder.get("folder_id") or "")
+                    parent_id = str(folder.get("parent_id") or "")
+                    parent_key = parent_id if parent_id in ids and parent_id != fid else ""
+                    mapping.setdefault(parent_key, []).append(folder)
+                children_by_parent[acct_key] = mapping
+
+            tree_col, notes_col = st.columns([0.34, 0.66])
+            with tree_col:
+                st.markdown("#### Accounts and folders")
+                for acct_key, acct in accounts_by_key.items():
+                    acct_name = str(acct.get("name") or "")
+                    acct_node_key = notes_account_tree_key(acct_key)
+                    acct_is_selected = (
+                        acct_key == selected_acct_key and not selected_folder_id
+                    )
+                    acct_total = sum(
+                        int(folder.get("note_count") or 0)
+                        for folder in folders_by_account.get(acct_key, [])
+                    )
+                    acct_row = st.columns([0.09, 0.91])
+                    acct_children = children_by_parent.get(acct_key, {}).get("", [])
+                    with acct_row[0]:
+                        if acct_children:
+                            toggle_label = "▾" if acct_node_key in expanded else "▸"
+                            if st.button(
+                                toggle_label,
+                                key=f"note_account_toggle_{acct_key}",
+                                help="Expand or collapse account folders",
+                            ):
+                                new_expanded = set(expanded)
+                                if acct_node_key in new_expanded:
+                                    new_expanded.discard(acct_node_key)
+                                else:
+                                    new_expanded.add(acct_node_key)
+                                st.session_state.notes_tree_expanded = sorted(
+                                    new_expanded
+                                )
+                                st.rerun()
+                        else:
+                            st.caption("•")
+                    with acct_row[1]:
+                        acct_label = f"{acct_name} ({acct_total})"
+                        if st.button(
+                            acct_label,
+                            key=f"note_account_select_{acct_key}",
+                            type="primary" if acct_is_selected else "secondary",
+                            use_container_width=True,
+                        ):
+                            st.session_state.notes_selected_account_id = acct_key
+                            st.session_state.notes_selected_account_name = acct_name
+                            st.session_state.notes_selected_folder_id = ""
+                            st.session_state.notes_selected_note_id = ""
+                            st.session_state.notes_tree_expanded = [
+                                acct_node_key
+                            ]
+                            st.rerun()
+
+                    def render_folder_rows(
+                        parent_id: str,
+                        depth: int,
+                        *,
+                        acct_key: str = acct_key,
+                        expanded_now: set[str] = expanded,
+                        selected_folder_now: str = selected_folder_id,
+                    ) -> None:
+                        for folder in children_by_parent.get(acct_key, {}).get(
+                            parent_id, []
+                        ):
+                            fid = str(folder.get("id") or folder.get("folder_id") or "")
+                            fkey = notes_folder_key(acct_key, fid)
+                            label_name = str(folder.get("name") or "")
+                            note_count = int(folder.get("note_count") or 0)
+                            children = children_by_parent.get(acct_key, {}).get(
+                                fid, []
+                            )
+                            spacer = min(0.035 * (depth + 1), 0.34)
+                            row = st.columns(
+                                [0.09, max(spacer, 0.001), max(0.9 - spacer, 0.2)]
+                            )
+                            with row[0]:
+                                if children:
+                                    if st.button(
+                                        "▾" if fkey in expanded_now else "▸",
+                                        key=f"note_folder_toggle_{acct_key}_{fid}",
+                                        help="Expand or collapse folder",
+                                    ):
+                                        new_expanded = set(expanded_now)
+                                        if fkey in new_expanded:
+                                            new_expanded.discard(fkey)
+                                        else:
+                                            new_expanded.add(fkey)
+                                        st.session_state.notes_tree_expanded = sorted(
+                                            new_expanded
+                                        )
+                                        st.rerun()
+                                else:
+                                    st.caption("•")
+                            with row[2]:
+                                is_selected = (
+                                    acct_key == selected_acct_key
+                                    and fid == selected_folder_now
+                                )
+                                if st.button(
+                                    f"{label_name} ({note_count})",
+                                    key=f"note_folder_select_{acct_key}_{fid}",
+                                    type="primary" if is_selected else "secondary",
+                                    use_container_width=True,
+                                ):
+                                    st.session_state.notes_selected_account_id = acct_key
+                                    st.session_state.notes_selected_account_name = str(
+                                        folder.get("account") or acct_name
+                                    )
+                                    st.session_state.notes_selected_folder_id = fid
+                                    st.session_state.notes_selected_note_id = ""
+                                    st.session_state.notes_tree_expanded = sorted(
+                                        notes_folder_chain_keys(
+                                            acct_key, fid, visible_folders
+                                        )
+                                    )
+                                    st.rerun()
+                            if fkey in expanded_now:
+                                render_folder_rows(fid, depth + 1)
+
+                    if acct_node_key in expanded:
+                        render_folder_rows("", 0)
+                    if acct_key != list(accounts_by_key.keys())[-1]:
+                        st.caption("")
+
+            with notes_col:
+                selected_acct = accounts_by_key.get(selected_acct_key, {})
+                acct_name = str(selected_acct.get("name") or "")
+                if selected_folder is not None:
+                    selected_folder_path = str(
+                        selected_folder.get("path")
+                        or f"/{selected_folder.get('name') or ''}"
+                    )
+                    st.markdown(f"#### {selected_folder_path}")
                     st.caption(
-                        f"{note.get('account', '')} / {note.get('folder', '')} | "
-                        f"modified {note.get('modified_at') or 'unknown'}"
-                    )
-                    if note.get("excerpt"):
-                        st.write(note["excerpt"])
-
-        st.divider()
-        st.markdown("### Amend an Apple Note (requires approval)")
-        st.caption(
-            "Select a note to load its current content. Edits, appends, and "
-            "trash moves are prepared as proposals and only run after approval "
-            "in Pending Approvals. Notes with attachments can be moved to trash, "
-            "but body edits are blocked."
-        )
-        note_labels = {
-            note["id"]: (
-                f"{note.get('title') or '(untitled)'} [{note.get('account', '')} / "
-                f"{note.get('folder', '')}]"
-            )
-            for note in recent_items
-        }
-        folder_options = {
-            f"{folder.get('account', '')} / {folder.get('name', '')}": folder
-            for folder in folders
-        }
-
-        if not note_labels:
-            st.caption("Indexed Apple Notes will appear here after a sync.")
-        else:
-            picked_note_id = st.selectbox(
-                "Select an Apple Note to view or amend",
-                list(note_labels.keys()),
-                format_func=lambda note_id: note_labels[note_id],
-                key="note_amend_select",
-            )
-            detail_resp = api_get(
-                "/api/notes/detail", params={"note_id": picked_note_id}
-            )
-            if detail_resp.status_code != 200:
-                st.error(
-                    response_error_detail(
-                        detail_resp, "Could not load the selected Apple Note."
-                    )
-                )
-            else:
-                detail = detail_resp.json()["note"]
-                st.markdown(f"**{detail.get('title') or '(untitled)'}**")
-                st.caption(
-                    f"{detail.get('account', '')} / {detail.get('folder', '')} | "
-                    f"modified {detail.get('modified_at') or 'unknown'}"
-                )
-                detail_revision = (
-                    f"{picked_note_id}:{detail.get('modified_at') or ''}"
-                )
-                current_body = detail.get("body") or ""
-                if detail.get("has_attachments"):
-                    attachment_count = int(detail.get("attachment_count") or 0)
-                    st.warning(
-                        f"This note has {attachment_count} attachment(s). Body edits "
-                        "and appends are blocked so attachments are not stripped. "
-                        "You can still propose moving it to trash."
-                    )
-                    st.text_area(
-                        "Current note body (read-only)",
-                        value=current_body,
-                        height=180,
-                        disabled=True,
-                        key=f"note_readonly_{detail_revision}",
+                        f"{acct_name} · "
+                        f"{int(selected_folder.get('note_count') or 0)} note(s) "
+                        "directly in this folder"
                     )
                 else:
-                    mode_label = st.radio(
-                        "Amendment type",
-                        ["Edit current body (replace)", "Append to current body"],
-                        horizontal=True,
-                        key=f"note_amend_mode_{picked_note_id}",
-                    )
-                    amend_title = st.text_input(
-                        "Amended note title",
-                        value=detail.get("title") or "",
-                        key=f"note_amend_title_{detail_revision}",
-                    )
-                    if mode_label == "Append to current body":
-                        st.caption("Current note body (kept as-is):")
-                        st.code(current_body or "(empty note body)", language=None)
-                        amend_content = st.text_area(
-                            "Text to append",
-                            height=160,
-                            placeholder="Add more content to this note...",
-                            key=f"note_append_{detail_revision}",
+                    selected_folder_path = ""
+                    st.markdown(f"#### {acct_name}")
+                    st.caption("All notes in this account")
+
+                folder_notes_resp = api_get(
+                    "/api/notes/folder-notes",
+                    params={
+                        "account_id": str(selected_acct.get("id") or ""),
+                        "account": acct_name,
+                        "folder_id": selected_folder_id,
+                        "limit": 300,
+                    },
+                )
+                folder_notes: list[dict] = []
+                total_in_view = 0
+                if folder_notes_resp.status_code != 200:
+                    st.error(
+                        response_error_detail(
+                            folder_notes_resp,
+                            "Could not load Apple Notes for this folder.",
                         )
+                    )
+                else:
+                    folder_data = folder_notes_resp.json()
+                    folder_notes = folder_data.get("notes") or []
+                    total_in_view = int(folder_data.get("total_count") or 0)
+                    if not folder_notes:
                         st.caption(
-                            "Append mode: approval keeps the current body, adds "
-                            "this text after it, re-checks the live note, blocks "
-                            "notes with attachments, and refuses newer edits."
+                            "No indexed Apple Notes in this folder. Use Refresh Notes "
+                            "after syncing."
                         )
-                        update_label = "Propose Append to Note"
-                        update_mode = "append"
                     else:
-                        st.caption(
-                            "The current note body is loaded below. Editing it "
-                            "will replace the full body after approval."
-                        )
-                        amend_content = st.text_area(
-                            "Edit current body",
-                            value=current_body,
-                            height=260,
-                            key=f"note_replace_{detail_revision}",
-                        )
-                        st.caption(
-                            "Replace mode: approval replaces the full note body, "
-                            "re-checks the live note, blocks notes with attachments, "
-                            "and refuses newer edits."
-                        )
-                        update_label = "Propose Note Edit"
-                        update_mode = "replace"
-
-                    if st.button(
-                        update_label,
-                        key=f"note_update_submit_{picked_note_id}_{update_mode}",
-                    ):
-                        prop_resp = api_post(
-                            f"/api/notes/{quote(picked_note_id, safe='')}/update-proposal",
-                            {
-                                "title": amend_title,
-                                "content": amend_content,
-                                "mode": update_mode,
-                            },
-                        )
-                        if prop_resp.status_code == 200:
-                            st.session_state.notes_notice = (
-                                "Prepared Apple Notes append proposal. Review it in "
-                                "Pending Approvals."
-                                if update_mode == "append"
-                                else "Prepared Apple Notes edit proposal. Review it "
-                                "in Pending Approvals."
-                            )
-                            st.rerun()
+                        filter_query = st.text_input(
+                            "Filter notes in this view",
+                            key=(
+                                f"notes_filter_{selected_acct_key}_"
+                                f"{selected_folder_id or 'root'}"
+                            ),
+                            placeholder="Filter by note title or snippet",
+                        ).strip().casefold()
+                        if filter_query:
+                            visible_notes = [
+                                note
+                                for note in folder_notes
+                                if filter_query in str(note.get("title") or "").casefold()
+                                or filter_query in str(note.get("excerpt") or "").casefold()
+                            ]
                         else:
-                            st.error(
-                                response_error_detail(
-                                    prop_resp,
-                                    "Could not prepare note append proposal."
-                                    if update_mode == "append"
-                                    else "Could not prepare note edit proposal.",
-                                )
+                            visible_notes = folder_notes
+                        if total_in_view > len(folder_notes):
+                            st.caption(
+                                f"Showing the {len(folder_notes)} most recent of "
+                                f"{total_in_view} notes. Filter or select a folder to narrow."
                             )
+                        selected_note_now = str(
+                            st.session_state.get("notes_selected_note_id") or ""
+                        )
+                        for note in visible_notes:
+                            note_id = str(note.get("id") or "")
+                            note_label = str(note.get("title") or "(untitled)")
+                            att_count = int(note.get("attachment_count") or 0)
+                            if note.get("has_attachments"):
+                                note_label += f" · {att_count} attachment(s)"
+                            note_folder_path = str(note.get("folder_path") or "")
+                            if note_folder_path:
+                                note_label += f" · {note_folder_path}"
+                            modified = str(note.get("modified_at") or "")
+                            if modified:
+                                note_label += f" · {modified}"
+                            if st.button(
+                                note_label,
+                                key=f"note_pick_{note_id}",
+                                type=(
+                                    "primary"
+                                    if note_id == selected_note_now
+                                    else "secondary"
+                                ),
+                                use_container_width=True,
+                            ):
+                                st.session_state.notes_selected_note_id = note_id
+                                note_acct_key = str(
+                                    note.get("account_id")
+                                    or notes_account_key(
+                                        {
+                                            "id": note.get("account_id"),
+                                            "name": note.get("account"),
+                                        }
+                                    )
+                                )
+                                note_folder_id = str(note.get("folder_id") or "")
+                                st.session_state.notes_selected_account_id = (
+                                    note_acct_key
+                                )
+                                st.session_state.notes_selected_account_name = str(
+                                    note.get("account") or ""
+                                )
+                                st.session_state.notes_selected_folder_id = (
+                                    note_folder_id
+                                )
+                                st.session_state.notes_tree_expanded = sorted(
+                                    notes_folder_chain_keys(
+                                        note_acct_key,
+                                        note_folder_id,
+                                        visible_folders,
+                                    )
+                                )
+                                st.rerun()
+                        if not visible_notes:
+                            st.caption("No notes match the filter.")
 
-                with st.expander("Move Selected Note to Trash", expanded=False):
-                    st.caption(
-                        "Approval moves this note to Recently Deleted or Second "
-                        "Brain Trash. It never permanently deletes the note."
+                st.divider()
+                st.markdown("### Amend an Apple Note (requires approval)")
+                st.caption(
+                    "Select a folder or account in the tree, pick a note, then "
+                    "prepare an edit, append, or trash move. Changes only run after "
+                    "approval in Pending Approvals."
+                )
+                picked_note_id = str(
+                    st.session_state.get("notes_selected_note_id") or ""
+                )
+                if not picked_note_id:
+                    st.caption("Pick an Apple Note above to view or amend it.")
+                else:
+                    detail_resp = api_get(
+                        "/api/notes/detail", params={"note_id": picked_note_id}
                     )
-                    if st.button(
-                        "Propose Note Delete",
-                        key=f"note_delete_submit_{detail_revision}",
-                    ):
-                        prop_resp = api_post(
-                            f"/api/notes/{quote(picked_note_id, safe='')}/delete-proposal",
-                            {},
+                    if detail_resp.status_code != 200:
+                        st.warning(
+                            response_error_detail(
+                                detail_resp,
+                                "Could not load the selected Apple Note. Refresh Notes "
+                                "and pick it again.",
+                            )
                         )
-                        if prop_resp.status_code == 200:
-                            st.session_state.notes_notice = (
-                                "Prepared Apple Notes delete proposal. Review "
-                                "destination in Pending Approvals."
+                    else:
+                        detail = detail_resp.json()["note"]
+                        detail_folder_path = str(
+                            detail.get("folder_path")
+                            or f"/{detail.get('folder') or ''}"
+                        )
+                        st.markdown(
+                            f"**{detail.get('title') or '(untitled)'}**"
+                        )
+                        st.caption(
+                            f"{detail.get('account', '')} · {detail_folder_path} | "
+                            f"modified {detail.get('modified_at') or 'unknown'}"
+                        )
+                        detail_revision = (
+                            f"{picked_note_id}:{detail.get('modified_at') or ''}"
+                        )
+                        current_body = detail.get("body") or ""
+                        attachment_edits_enabled = bool(
+                            notes_status.get("attachment_edits_enabled")
+                        )
+                        if detail.get("has_attachments"):
+                            attachment_count = int(
+                                detail.get("attachment_count") or 0
                             )
-                            st.rerun()
-                        else:
-                            st.error(
-                                response_error_detail(
-                                    prop_resp,
-                                    "Could not prepare note delete proposal.",
+                            if not attachment_edits_enabled:
+                                st.warning(
+                                    f"This note has {attachment_count} attachment(s). "
+                                    "Attachment text editing is disabled until the "
+                                    "live preservation test passes, so this note is "
+                                    "read-only. You can still propose moving it to trash."
                                 )
+                                st.text_area(
+                                    "Current note body (read-only)",
+                                    value=current_body,
+                                    height=180,
+                                    disabled=True,
+                                    key=f"note_readonly_{detail_revision}",
+                                )
+                            else:
+                                cache_key = (
+                                    f"{picked_note_id}:"
+                                    f"{detail.get('modified_at') or ''}"
+                                )
+                                view_cache = st.session_state.get(
+                                    "notes_attachment_view_cache"
+                                )
+                                if not isinstance(view_cache, dict):
+                                    view_cache = {}
+                                cached_view = view_cache.get(cache_key)
+                                if cached_view is None:
+                                    view_resp = api_get(
+                                        "/api/notes/attachment-view",
+                                        params={"note_id": picked_note_id},
+                                    )
+                                    if view_resp.status_code == 200:
+                                        cached_view = {
+                                            "ok": True,
+                                            "view": view_resp.json()["view"],
+                                        }
+                                    else:
+                                        cached_view = {
+                                            "ok": False,
+                                            "error": response_error_detail(
+                                                view_resp,
+                                                "Could not load attachment-safe editor.",
+                                            ),
+                                        }
+                                    view_cache[cache_key] = cached_view
+                                    if len(view_cache) > 20:
+                                        view_cache = dict(
+                                            list(view_cache.items())[-20:]
+                                        )
+                                    st.session_state.notes_attachment_view_cache = (
+                                        view_cache
+                                    )
+                                if not cached_view.get("ok"):
+                                    st.warning(
+                                        "Attachment editing is unavailable for this "
+                                        "note, so it remains read-only: "
+                                        f"{cached_view.get('error') or 'unknown error'}"
+                                    )
+                                    st.text_area(
+                                        "Current note body (read-only)",
+                                        value=current_body,
+                                        height=180,
+                                        disabled=True,
+                                        key=f"note_readonly_{detail_revision}",
+                                    )
+                                else:
+                                    attachment_view_data = cached_view["view"]
+                                    st.info(
+                                        "Attachments are locked in place. Edit only "
+                                        "the text segments; images and PDFs stay "
+                                        "untouched."
+                                    )
+                                    attachments_view = (
+                                        attachment_view_data.get("attachments") or []
+                                    )
+                                    if attachments_view:
+                                        st.caption(
+                                            "Locked attachments: "
+                                            + ", ".join(
+                                                str(att.get("label") or "[Attachment]")
+                                                for att in attachments_view
+                                            )
+                                        )
+                                    segment_values: list[dict] = []
+                                    segments_view = (
+                                        attachment_view_data.get("segments") or []
+                                    )
+                                    for seg_index, segment in enumerate(segments_view):
+                                        seg_id = int(segment.get("id", seg_index))
+                                        seg_value = st.text_area(
+                                            f"Text segment {seg_index + 1}",
+                                            value=str(segment.get("text") or ""),
+                                            height=140,
+                                            key=(
+                                                f"note_att_seg_{picked_note_id}_"
+                                                f"{detail_revision}_{seg_id}"
+                                            ),
+                                        )
+                                        segment_values.append(
+                                            {"id": seg_id, "text": seg_value}
+                                        )
+                                        if seg_index < len(attachments_view):
+                                            attachment = attachments_view[seg_index]
+                                            st.caption(
+                                                "Locked position: "
+                                                f"{attachment.get('label') or '[Attachment]'}"
+                                            )
+                                    if st.button(
+                                        "Propose Attachment-Safe Edit",
+                                        key=(
+                                            f"note_attachment_update_"
+                                            f"{picked_note_id}"
+                                        ),
+                                    ):
+                                        prop_resp = api_post(
+                                            f"/api/notes/{quote(picked_note_id, safe='')}/update-proposal",
+                                            {
+                                                "mode": "attachment_text",
+                                                "segments": segment_values,
+                                                "base_sha256": attachment_view_data.get(
+                                                    "base_sha256"
+                                                ),
+                                            },
+                                        )
+                                        if prop_resp.status_code == 200:
+                                            st.session_state.notes_notice = (
+                                                "Prepared Apple Notes attachment-safe "
+                                                "edit proposal. Review it in Pending "
+                                                "Approvals."
+                                            )
+                                            st.rerun()
+                                        else:
+                                            st.error(
+                                                response_error_detail(
+                                                    prop_resp,
+                                                    "Could not prepare attachment-safe "
+                                                    "edit proposal.",
+                                                )
+                                            )
+                                    st.caption(
+                                        "Approval re-checks the live note, refuses "
+                                        "newer edits or attachment changes, snapshots "
+                                        "the original body, then verifies every "
+                                        "attachment and text segment after writing."
+                                    )
+                        else:
+                            mode_label = st.radio(
+                                "Amendment type",
+                                ["Edit current body (replace)", "Append to current body"],
+                                horizontal=True,
+                                key=f"note_amend_mode_{picked_note_id}",
                             )
+                            amend_title = st.text_input(
+                                "Amended note title",
+                                value=detail.get("title") or "",
+                                key=f"note_amend_title_{detail_revision}",
+                            )
+                            if mode_label == "Append to current body":
+                                st.caption("Current note body (kept as-is):")
+                                st.code(current_body or "(empty note body)", language=None)
+                                amend_content = st.text_area(
+                                    "Text to append",
+                                    height=160,
+                                    placeholder="Add more content to this note...",
+                                    key=f"note_append_{detail_revision}",
+                                )
+                                st.caption(
+                                    "Append mode: approval keeps the current body, adds "
+                                    "this text after it, re-checks the live note, "
+                                    "blocks notes with attachments, and refuses newer "
+                                    "edits."
+                                )
+                                update_label = "Propose Append to Note"
+                                update_mode = "append"
+                            else:
+                                st.caption(
+                                    "The current note body is loaded below. Editing it "
+                                    "will replace the full body after approval."
+                                )
+                                amend_content = st.text_area(
+                                    "Edit current body",
+                                    value=current_body,
+                                    height=260,
+                                    key=f"note_replace_{detail_revision}",
+                                )
+                                st.caption(
+                                    "Replace mode: approval replaces the full note body, "
+                                    "re-checks the live note, blocks notes with "
+                                    "attachments, and refuses newer edits."
+                                )
+                                update_label = "Propose Note Edit"
+                                update_mode = "replace"
+
+                            if st.button(
+                                update_label,
+                                key=f"note_update_submit_{picked_note_id}_{update_mode}",
+                            ):
+                                prop_resp = api_post(
+                                    f"/api/notes/{quote(picked_note_id, safe='')}/update-proposal",
+                                    {
+                                        "title": amend_title,
+                                        "content": amend_content,
+                                        "mode": update_mode,
+                                    },
+                                )
+                                if prop_resp.status_code == 200:
+                                    st.session_state.notes_notice = (
+                                        "Prepared Apple Notes append proposal. Review it in "
+                                        "Pending Approvals."
+                                        if update_mode == "append"
+                                        else "Prepared Apple Notes edit proposal. Review it "
+                                        "in Pending Approvals."
+                                    )
+                                    st.rerun()
+                                else:
+                                    st.error(
+                                        response_error_detail(
+                                            prop_resp,
+                                            "Could not prepare note append proposal."
+                                            if update_mode == "append"
+                                            else "Could not prepare note edit proposal.",
+                                        )
+                                    )
+
+                        with st.expander("Move Selected Note to Trash", expanded=False):
+                            st.caption(
+                                "Approval moves this note to Recently Deleted or Second "
+                                "Brain Trash. It never permanently deletes the note."
+                            )
+                            if st.button(
+                                "Propose Note Delete",
+                                key=f"note_delete_submit_{detail_revision}",
+                            ):
+                                prop_resp = api_post(
+                                    f"/api/notes/{quote(picked_note_id, safe='')}/delete-proposal",
+                                    {},
+                                )
+                                if prop_resp.status_code == 200:
+                                    st.session_state.notes_notice = (
+                                        "Prepared Apple Notes delete proposal. Review "
+                                        "destination in Pending Approvals."
+                                    )
+                                    st.rerun()
+                                else:
+                                    st.error(
+                                        response_error_detail(
+                                            prop_resp,
+                                            "Could not prepare note delete proposal.",
+                                        )
+                                    )
 
         st.divider()
         st.markdown("### Add a New Apple Note (requires approval)")
@@ -1623,6 +2120,33 @@ with tab_notes:
             if not folder_options:
                 st.caption("Refresh Apple Notes to load account folders first.")
             else:
+                default_folder_label = next(
+                    (
+                        label
+                        for label, folder in folder_options.items()
+                        if str(folder.get("id") or folder.get("folder_id") or "")
+                        == str(st.session_state.get("notes_selected_folder_id") or "")
+                        and notes_account_key(
+                            {
+                                "id": folder.get("account_id"),
+                                "name": folder.get("account"),
+                            }
+                        )
+                        == str(st.session_state.get("notes_selected_account_id") or "")
+                    ),
+                    "",
+                )
+                default_context = (
+                    f"{st.session_state.get('notes_selected_account_id') or ''}|"
+                    f"{st.session_state.get('notes_selected_folder_id') or ''}"
+                )
+                if (
+                    default_folder_label
+                    and st.session_state.get("notes_create_default_for")
+                    != default_context
+                ):
+                    st.session_state.note_create_folder = default_folder_label
+                    st.session_state.notes_create_default_for = default_context
                 with st.form("note_create_proposal_form"):
                     create_folder_label = st.selectbox(
                         "Account / Folder",

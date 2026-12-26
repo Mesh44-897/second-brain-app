@@ -21,6 +21,7 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
@@ -33,8 +34,10 @@ TOOLS = [
     {"name": "status", "description": "Status", "inputSchema": {"type": "object"}},
     {"name": "export_notes", "description": "Export", "inputSchema": {"type": "object"}},
     {"name": "get_note", "description": "Get note", "inputSchema": {"type": "object"}},
+    {"name": "get_note_raw", "description": "Get raw note", "inputSchema": {"type": "object"}},
     {"name": "create_note", "description": "Create note", "inputSchema": {"type": "object"}},
     {"name": "update_note", "description": "Update note", "inputSchema": {"type": "object"}},
+    {"name": "replace_note_html", "description": "Replace note HTML", "inputSchema": {"type": "object"}},
     {"name": "delete_note", "description": "Delete note", "inputSchema": {"type": "object"}},
 ]
 
@@ -68,6 +71,7 @@ def make_folder(
         "folder": name,
         "id": fid,
         "folder_id": fid,
+        "parent_id": account_id or f"acct-{account.lower()}",
         "note_count": 0,
     }
     item.update(overrides)
@@ -171,6 +175,12 @@ def _derive_folders(state: dict[str, Any]) -> list[dict[str, Any]]:
         item["note_count"] = count
         item["folder_id"] = item.get("folder_id") or item.get("id")
         item["folder"] = item.get("folder") or item.get("name")
+        item["parent_id"] = (
+            item.get("parent_id")
+            or item.get("parent")
+            or item.get("account_id")
+            or f"acct-{str(item.get('account') or '').lower()}"
+        )
         folders.append(item)
     return folders
 
@@ -271,6 +281,14 @@ def _run_tool(state: dict[str, Any], name: str, arguments: dict[str, Any]) -> di
             raise ValueError("Apple Note not found.")
         payload = _export_payload({**state, "notes": [note]})["notes"][0]
         return {"note": payload}
+    if name == "get_note_raw":
+        note_id = str(arguments.get("note_id") or "").strip()
+        note = _find_note(state, note_id)
+        if note is None:
+            raise ValueError("Apple Note not found.")
+        payload = _export_payload({**state, "notes": [note]})["notes"][0]
+        # Fake bodies are already raw; real server raw tool preserves inline data.
+        return {"note": payload}
     if name == "create_note":
         account = str(arguments.get("account") or "").strip()
         folder = str(arguments.get("folder") or "").strip()
@@ -330,6 +348,53 @@ def _run_tool(state: dict[str, Any], name: str, arguments: dict[str, Any]) -> di
         note["plaintext"] = f"{title}\n{content}".strip()
         note["modified"] = _iso_now()
         return {"id": note_id, "title": title}
+    if name == "replace_note_html":
+        note_id = str(arguments.get("note_id") or "").strip()
+        html_body = str(arguments.get("html_body") or "")
+        try:
+            expected_count = int(arguments.get("expected_attachment_count"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("expected_attachment_count is required.") from exc
+        if not note_id:
+            raise ValueError("note_id is required.")
+        if not html_body:
+            raise ValueError("html_body is required.")
+        note = _find_note(state, note_id)
+        if note is None:
+            raise RuntimeError("Apple Note not found.")
+        if note.get("password_protected"):
+            raise RuntimeError("Locked Apple Notes cannot be edited by automation.")
+        live_count = len(note.get("attachments") or [])
+        if live_count != expected_count:
+            raise RuntimeError(
+                "Apple Note attachment count changed before body replacement."
+            )
+        if state.get("fail_replace_note_html"):
+            raise RuntimeError(str(state.get("fail_replace_note_html")))
+        if state.get("corrupt_next_replace"):
+            mode = str(state.get("corrupt_next_replace"))
+            if mode == "drop_attachment":
+                html_body = re.sub(
+                    r"<(?:img|object|embed)\b[^>]*>",
+                    "",
+                    html_body,
+                    flags=re.IGNORECASE,
+                )
+            elif mode == "rewrite_attachment":
+                html_body = re.sub(
+                    r"<(?:img|object|embed)\b[^>]*>",
+                    '<img src="data:image/png;base64,CORRUPT">',
+                    html_body,
+                    flags=re.IGNORECASE,
+                )
+            elif mode == "text_mismatch":
+                html_body = html_body + "<div>unexpected</div>"
+            state["corrupt_next_replace"] = ""
+        note["body_html"] = html_body
+        plain = re.sub(r"<[^>]+>", " ", html_body)
+        note["plaintext"] = " ".join(html.unescape(plain).split())
+        note["modified"] = _iso_now()
+        return {"id": note_id, "expected_attachment_count": expected_count}
     if name == "delete_note":
         note_id = str(arguments.get("note_id") or "").strip()
         if not note_id:

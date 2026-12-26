@@ -73,6 +73,55 @@ def test_parse_records_and_strip_data_urls() -> None:
     assert locked["title"] == "Locked Diary"
 
 
+def test_parse_records_nested_folders_include_parent_and_empty_folders() -> None:
+    fields = lambda *values: ns.FIELD_SEP.join(str(v) for v in values)  # noqa: E731
+    raw = ns.RECORD_SEP.join(
+        [
+            fields("A", "All iCloud", "acct-icloud"),
+            fields(
+                "F",
+                "All iCloud",
+                "acct-icloud",
+                "Notes",
+                "folder-notes",
+                "acct-icloud",
+                "1",
+            ),
+            fields(
+                "F",
+                "All iCloud",
+                "acct-icloud",
+                "Hall",
+                "folder-hall",
+                "folder-notes",
+                "0",
+            ),
+            fields(
+                "F",
+                "All iCloud",
+                "acct-icloud",
+                "Empty",
+                "folder-empty",
+                "acct-icloud",
+                "0",
+            ),
+        ]
+    )
+    parsed = ns._parse_records(raw)
+    by_id = {folder["id"]: folder for folder in parsed["folders"]}
+    assert by_id["folder-notes"]["parent_id"] == "acct-icloud"
+    assert by_id["folder-notes"]["note_count"] == 1
+    assert by_id["folder-hall"]["parent_id"] == "folder-notes"
+    assert by_id["folder-hall"]["note_count"] == 0
+    assert by_id["folder-empty"]["parent_id"] == "acct-icloud"
+    assert by_id["folder-empty"]["note_count"] == 0
+
+    # Legacy flat folder records remain readable as account-root folders.
+    legacy = ns._parse_records(_sample_raw())
+    assert legacy["folders"][0]["parent_id"] == "acct-icloud"
+    assert legacy["folders"][0]["note_count"] == 2
+
+
 def test_parse_records_dedupes_duplicate_note_records() -> None:
     parsed = ns._parse_records(_sample_raw() + ns.RECORD_SEP + _sample_raw())
     assert [note["id"] for note in parsed["notes"]] == ["note-1", "note-2"]
@@ -110,12 +159,21 @@ def test_update_and_delete_scripts_return_results_without_mutating_refs() -> Non
     assert "move noteRef to destFolder" in ns.DELETE_NOTE_SCRIPT
     assert "move n to" not in ns.DELETE_NOTE_SCRIPT
     assert "contents of candidate" not in ns.DELETE_NOTE_SCRIPT
+    # Attachment-safe writes read the body from a private UTF-8 file instead of
+    # argv, because inline base64 bodies can exceed macOS argument limits.
+    assert "read (POSIX file htmlPath) as «class utf8»" in ns.REPLACE_NOTE_HTML_SCRIPT
+    assert "set htmlBody to item 2 of argv" not in ns.REPLACE_NOTE_HTML_SCRIPT
+    for script in (ns.EXPORT_SCRIPT, ns.STATUS_SCRIPT, ns.GET_NOTE_SCRIPT):
+        assert "subFolders" in script
+    for script in (ns.EXPORT_SCRIPT, ns.STATUS_SCRIPT):
+        assert "container of f" in script
 
 
 def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
     monkeypatch,
 ) -> None:
     calls: list[tuple[str, list[str]]] = []
+    replace_bodies: list[str] = []
 
     def fake_run(script: str, args: list[str] | None = None) -> str:
         args = list(args or [])
@@ -135,6 +193,9 @@ def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
         if script is ns.CREATE_NOTE_SCRIPT:
             return "new-note-id"
         if script is ns.UPDATE_NOTE_SCRIPT:
+            return "UPDATED"
+        if script is ns.REPLACE_NOTE_HTML_SCRIPT:
+            replace_bodies.append(Path(args[1]).read_text(encoding="utf-8"))
             return "UPDATED"
         if script is ns.DELETE_NOTE_SCRIPT:
             return "Recently Deleted"
@@ -173,6 +234,31 @@ def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
     assert "&lt;script&gt;" in create_args[3]
     # Dynamic values are passed as argv, never embedded in the AppleScript.
     assert injection not in ns.CREATE_NOTE_SCRIPT
+
+    got_raw = ns.tool_get_note_raw({"note_id": "note-1"})
+    assert "data:image/png;base64,AAAA" in got_raw["note"]["body_html"]
+    assert "AAAA" in got_raw["note"]["body_html"]
+
+    big_html = (
+        "<h1>Garden Plans</h1><div>Edited text</div>"
+        '<img src="data:image/png;base64,' + ("A" * 400000) + '">'
+    )
+    replaced = ns.tool_replace_note_html(
+        {
+            "note_id": "note-1",
+            "html_body": big_html,
+            "expected_attachment_count": 1,
+        }
+    )
+    assert replaced == {"id": "note-1", "expected_attachment_count": 1}
+    replace_args = [
+        args for script, args in calls if script is ns.REPLACE_NOTE_HTML_SCRIPT
+    ][0]
+    assert replace_args[0] == "note-1"
+    assert replace_args[1].endswith(".html")
+    assert replace_args[2] == "1"
+    assert replace_bodies == [big_html]
+    assert not Path(replace_args[1]).exists()
 
     updated = ns.tool_update_note(
         {"note_id": "note-1", "title": "Garden Plans", "content": "New body"}

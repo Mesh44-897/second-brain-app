@@ -123,6 +123,15 @@ def get_notes_enabled() -> bool:
     return value.strip().lower() not in {"0", "false", "no", "off"}
 
 
+def get_notes_attachment_edits_enabled() -> bool:
+    value = _get_with_env_override(
+        "SB_NOTES_ATTACHMENT_EDITS_ENABLED",
+        "NOTES_ATTACHMENT_EDITS_ENABLED",
+        "false",
+    )
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def get_notes_mcp_command() -> str:
     default_command = f"{sys.executable} -m backend.notes_server"
     return _get_with_env_override(

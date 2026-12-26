@@ -14,6 +14,7 @@ from backend.notes_mcp import (
     notes_delete,
     notes_export,
     notes_get,
+    notes_get_raw,
     notes_status,
     notes_update,
     reset_notes_client,
@@ -88,8 +89,10 @@ def test_mcp_client_initialize_tools_and_typed_reads(tmp_path: Path) -> None:
             "status",
             "export_notes",
             "get_note",
+            "get_note_raw",
             "create_note",
             "update_note",
+            "replace_note_html",
             "delete_note",
         }
 
@@ -106,6 +109,9 @@ def test_mcp_client_initialize_tools_and_typed_reads(tmp_path: Path) -> None:
         fetched = notes_get("note-garden", client=client)
         assert fetched["note"]["title"] == "Garden Plans"
         assert read_state(state_path)["calls"][-1]["arguments"] == {"note_id": "note-garden"}
+
+        raw_fetched = notes_get_raw("note-garden", client=client)
+        assert raw_fetched["note"]["title"] == "Garden Plans"
 
         with pytest.raises(NotesMCPError, match="not found"):
             notes_get("missing-note", client=client)
