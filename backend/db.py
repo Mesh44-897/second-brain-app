@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS approval_requests (
     action_type TEXT NOT NULL,
     target_path TEXT NOT NULL,
     payload_sha256 TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'executed')),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'failed')),
     created_at TEXT NOT NULL,
     decided_at TEXT NULL,
     executed_at TEXT NULL
@@ -79,4 +79,30 @@ def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
             conn.execute(
                 "ALTER TABLE messages "
                 "ADD COLUMN used_notes INTEGER NOT NULL DEFAULT 0"
+            )
+        approval_sql = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'approval_requests'"
+        ).fetchone()
+        if approval_sql and "'failed'" not in str(approval_sql["sql"] or ""):
+            # Rebuild older approval tables whose CHECK constraint predates
+            # terminal 'failed' note-verification outcomes.
+            conn.executescript(
+                """
+                ALTER TABLE approval_requests RENAME TO approval_requests_old;
+                CREATE TABLE approval_requests (
+                    id TEXT PRIMARY KEY,
+                    action_type TEXT NOT NULL,
+                    target_path TEXT NOT NULL,
+                    payload_sha256 TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'executed', 'failed')),
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT NULL,
+                    executed_at TEXT NULL
+                );
+                INSERT INTO approval_requests
+                    (id, action_type, target_path, payload_sha256, status, created_at, decided_at, executed_at)
+                SELECT id, action_type, target_path, payload_sha256, status, created_at, decided_at, executed_at
+                FROM approval_requests_old;
+                DROP TABLE approval_requests_old;
+                """
             )

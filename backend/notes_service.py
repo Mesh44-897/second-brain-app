@@ -8,17 +8,21 @@ import threading
 from typing import Any
 
 from backend.config import (
+    get_notes_attachment_edits_enabled,
     get_notes_enabled,
     get_notes_mcp_timeout_seconds,
     get_notes_sync_interval_minutes,
 )
 from backend.db import DEFAULT_DB_PATH, get_connection
 from backend.notes_index import (
+    build_folder_tree,
     get_mirrored_note,
     get_notes_sync_state,
     hybrid_retrieve_notes,
     init_notes_db,
+    list_folder_notes,
     list_recent_notes,
+    normalize_folders,
     save_notes_sync_state,
     sync_notes_keyword_index,
     sync_notes_vector_index,
@@ -84,7 +88,15 @@ def sync_notes(
             save_notes_sync_state(db_path, last_sync_at=None, last_error=error)
             raise NotesMCPError(error)
 
-        kw_stats = sync_notes_keyword_index(notes, db_path=db_path)
+        accounts = payload.get("accounts") if isinstance(payload.get("accounts"), list) else []
+        folders = payload.get("folders") if isinstance(payload.get("folders"), list) else []
+        normalized_folders = normalize_folders(folders, accounts)
+        kw_stats = sync_notes_keyword_index(
+            notes,
+            db_path=db_path,
+            folders=normalized_folders,
+            accounts=accounts,
+        )
         vector_stats: dict[str, Any] = {}
         vector_error = ""
         try:
@@ -102,8 +114,6 @@ def sync_notes(
             errors.append({"note_id": "", "error": vector_error})
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        accounts = payload.get("accounts") if isinstance(payload.get("accounts"), list) else []
-        folders = payload.get("folders") if isinstance(payload.get("folders"), list) else []
         recently_deleted = (
             payload.get("recently_deleted")
             if isinstance(payload.get("recently_deleted"), list)
@@ -128,7 +138,7 @@ def sync_notes(
             last_sync_at=now_iso,
             last_error="",
             accounts=accounts,
-            folders=folders,
+            folders=normalized_folders,
             recently_deleted=recently_deleted,
             errors=errors,
             counts=counts,
@@ -214,6 +224,7 @@ def get_notes_status(
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict[str, Any]:
     state = get_notes_sync_state(db_path)
+    state["folders"] = normalize_folders(state["folders"], state["accounts"])
     mirror = state["mirror_counts"]
     export_counts = state["export_counts"]
     counts = {
@@ -239,9 +250,11 @@ def get_notes_status(
         "sync_interval_minutes": get_notes_sync_interval_minutes(),
         "accounts": state["accounts"],
         "folders": state["folders"],
+        "folder_tree": build_folder_tree(state["folders"], state["accounts"]),
         "recently_deleted": state["recently_deleted"],
         "errors": state["errors"],
         "counts": counts,
+        "attachment_edits_enabled": get_notes_attachment_edits_enabled(),
     }
 
 
@@ -259,6 +272,45 @@ def get_note_detail(
     db_path: Path = DEFAULT_DB_PATH,
 ) -> dict | None:
     return get_mirrored_note(note_id, db_path=db_path)
+
+
+def notes_for_folder(
+    *,
+    account_id: str = "",
+    account: str = "",
+    folder_id: str = "",
+    limit: int = 300,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict:
+    return list_folder_notes(
+        account_id=account_id,
+        account=account,
+        folder_id=folder_id,
+        limit=limit,
+        db_path=db_path,
+    )
+
+
+def get_folder_path(
+    *,
+    account_id: str = "",
+    account: str = "",
+    folder_id: str = "",
+    db_path: Path = DEFAULT_DB_PATH,
+) -> str:
+    state = get_notes_sync_state(db_path)
+    folders = normalize_folders(state["folders"], state["accounts"])
+    clean_avatar = account_id.strip()
+    clean_account = account.strip()
+    for folder in folders:
+        if folder_id and folder.get("folder_id") != folder_id:
+            continue
+        if clean_avatar and folder.get("account_id") != clean_avatar:
+            continue
+        if clean_account and folder.get("account") != clean_account:
+            continue
+        return str(folder.get("path") or "")
+    return ""
 
 
 def retrieve_notes(

@@ -62,7 +62,7 @@ def _chat_reply(messages: list[dict]) -> tuple[int, str]:
         return (
             200,
             "Use sheep wool insulation for the garden. "
-            "[Source: Apple Notes / iCloud / Notes / Garden Plans]",
+            "[Source: Apple Notes / iCloud · /Notes / Garden Plans]",
         )
 
     image_count = 0

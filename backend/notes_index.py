@@ -27,6 +27,176 @@ from backend.vector_index import (
 NOTES_COLLECTION_NAME = "second_brain_notes"
 EXCLUDED_FOLDERS = {"recently deleted", "second brain trash"}
 
+
+def normalize_folders(
+    folders: list[dict] | None,
+    accounts: list[dict] | None = None,
+) -> list[dict]:
+    """Attach parent IDs, canonical paths, and depths to flat folder records.
+
+    Accepts legacy flat exports without a parent_id and treats them as direct
+    children of their account. Never trusts folder names for identity.
+    """
+    raw_folders = [dict(item) for item in (folders or []) if isinstance(item, dict)]
+    account_id_by_name: dict[str, str] = {}
+    for account in accounts or []:
+        if not isinstance(account, dict):
+            continue
+        name = str(account.get("name") or "")
+        acct_id = str(account.get("id") or "")
+        if name:
+            account_id_by_name[name] = acct_id
+    keyed: dict[tuple[str, str], dict] = {}
+    order: list[tuple[str, str]] = []
+    for index, folder in enumerate(raw_folders):
+        account = str(folder.get("account") or "")
+        account_id = str(folder.get("account_id") or account_id_by_name.get(account) or "")
+        folder_id = str(folder.get("folder_id") or folder.get("id") or "")
+        if not folder_id:
+            folder_id = f"__folder_{account_id}_{index}"
+        account_key = account_id or account
+        key = (account_key, folder_id)
+        if key in keyed:
+            continue
+        name = str(folder.get("name") or folder.get("folder") or "")
+        parent_id = str(folder.get("parent_id") or account_id or account_key)
+        item = {
+            **folder,
+            "account": account,
+            "account_id": account_id,
+            "name": name,
+            "folder": name,
+            "id": folder_id,
+            "folder_id": folder_id,
+            "parent_id": parent_id,
+        }
+        try:
+            item["note_count"] = int(item.get("note_count") or 0)
+        except (TypeError, ValueError):
+            item["note_count"] = 0
+        keyed[key] = item
+        order.append(key)
+
+    # Determine each folder's parent folder (or account root) defensively.
+    parent_folder: dict[tuple[str, str], tuple[str, str] | None] = {}
+    for key, item in keyed.items():
+        acct_key = key[0]
+        parent_id = item["parent_id"]
+        parent_key: tuple[str, str] | None = None
+        if parent_id and parent_id != item.get("account_id") and parent_id != acct_key:
+            candidate = (acct_key, parent_id)
+            if candidate in keyed and candidate != key:
+                parent_key = candidate
+        parent_folder[key] = parent_key
+
+    paths: dict[tuple[str, str], tuple[str, int]] = {}
+
+    def resolve_path(key: tuple[str, str], seen: set[tuple[str, str]]) -> tuple[str, int]:
+        if key in paths:
+            return paths[key]
+        item = keyed[key]
+        parent_key = parent_folder.get(key)
+        if parent_key is None or parent_key in seen:
+            result = (f"/{item['name']}", 0)
+            paths[key] = result
+            return result
+        seen.add(key)
+        parent_path, parent_depth = resolve_path(parent_key, seen)
+        seen.discard(key)
+        result = (f"{parent_path}/{item['name']}", parent_depth + 1)
+        paths[key] = result
+        return result
+
+    normalized: list[dict] = []
+    for key in order:
+        item = keyed[key]
+        path, depth = resolve_path(key, set())
+        parent_key = parent_folder.get(key)
+        if parent_key is None:
+            item["parent_id"] = item.get("account_id") or key[0]
+        else:
+            item["parent_id"] = keyed[parent_key]["id"]
+        item["path"] = path
+        item["depth"] = depth
+        normalized.append(item)
+    return normalized
+
+
+def build_folder_tree(
+    folders: list[dict] | None,
+    accounts: list[dict] | None = None,
+) -> list[dict]:
+    """Build nested account/folder tree from normalized or flat folder records."""
+    normalized = normalize_folders(folders, accounts)
+    account_order: list[tuple[str, str]] = []
+    nodes_by_account: dict[str, dict] = {}
+    for account in accounts or []:
+        if not isinstance(account, dict):
+            continue
+        name = str(account.get("name") or "")
+        acct_id = str(account.get("id") or "")
+        key = acct_id or name
+        if key in nodes_by_account:
+            continue
+        node = {
+            "type": "account",
+            "id": acct_id,
+            "account": name,
+            "name": name,
+            "account_id": acct_id,
+            "path": "",
+            "note_count": 0,
+            "children": [],
+        }
+        nodes_by_account[key] = node
+        account_order.append((key, acct_id))
+    for folder in normalized:
+        acct_key = folder.get("account_id") or str(folder.get("account") or "")
+        if acct_key not in nodes_by_account:
+            name = str(folder.get("account") or "")
+            node = {
+                "type": "account",
+                "id": acct_key,
+                "account": name,
+                "name": name,
+                "account_id": acct_key,
+                "path": "",
+                "note_count": 0,
+                "children": [],
+            }
+            nodes_by_account[acct_key] = node
+            account_order.append((acct_key, acct_key))
+
+    folder_nodes: dict[tuple[str, str], dict] = {}
+    for folder in normalized:
+        acct_key = folder.get("account_id") or str(folder.get("account") or "")
+        node = {
+            "type": "folder",
+            "id": folder["id"],
+            "name": folder["name"],
+            "account": folder.get("account") or "",
+            "account_id": folder.get("account_id") or "",
+            "parent_id": folder.get("parent_id") or "",
+            "path": folder["path"],
+            "depth": folder["depth"],
+            "note_count": folder["note_count"],
+            "children": [],
+        }
+        folder_nodes[(acct_key, folder["id"])] = node
+        nodes_by_account[acct_key]["note_count"] += folder["note_count"]
+
+    for folder in normalized:
+        acct_key = folder.get("account_id") or str(folder.get("account") or "")
+        node = folder_nodes[(acct_key, folder["id"])]
+        parent_id = folder.get("parent_id") or ""
+        parent_node = folder_nodes.get((acct_key, parent_id))
+        if parent_node is not None and parent_node is not node:
+            parent_node["children"].append(node)
+        else:
+            nodes_by_account[acct_key]["children"].append(node)
+
+    return [nodes_by_account[key] for key, _acct_id in account_order]
+
 NOTES_SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS notes (
     id TEXT PRIMARY KEY,
@@ -34,6 +204,7 @@ CREATE TABLE IF NOT EXISTS notes (
     account_id TEXT NOT NULL DEFAULT '',
     folder TEXT NOT NULL,
     folder_id TEXT NOT NULL DEFAULT '',
+    folder_path TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT '',
@@ -68,6 +239,14 @@ def init_notes_db(db_path: Path = DEFAULT_DB_PATH) -> None:
     init_db(db_path)
     with get_connection(db_path) as conn:
         conn.executescript(NOTES_SCHEMA_SQL)
+        columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(notes)").fetchall()
+        }
+        if "folder_path" not in columns:
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''"
+            )
 
 
 def _note_attachments(note: dict) -> list[dict]:
@@ -117,6 +296,7 @@ def note_source_hash(
         str(note.get("account_id") or ""),
         str(note.get("folder") or ""),
         str(note.get("folder_id") or ""),
+        str(note.get("folder_path") or ""),
         str(note.get("title") or note.get("name") or ""),
         str(note.get("created") or note.get("created_at") or ""),
         str(note.get("modified") or note.get("modified_at") or ""),
@@ -156,10 +336,20 @@ def note_fingerprint(note: dict) -> str:
 def sync_notes_keyword_index(
     notes: list[dict],
     db_path: Path = DEFAULT_DB_PATH,
+    *,
+    folders: list[dict] | None = None,
+    accounts: list[dict] | None = None,
 ) -> dict:
     """Mirror exported notes into SQLite metadata and FTS5 chunks incrementally."""
     init_notes_db(db_path)
     now_iso = datetime.now(timezone.utc).isoformat()
+    normalized_folders = normalize_folders(folders, accounts)
+    folder_path_by_id: dict[tuple[str, str], str] = {}
+    folder_path_by_name: dict[tuple[str, str], str] = {}
+    for folder in normalized_folders:
+        acct_key = folder.get("account_id") or str(folder.get("account") or "")
+        folder_path_by_id[(acct_key, folder["id"])] = folder["path"]
+        folder_path_by_name[(acct_key, folder["name"])] = folder["path"]
 
     with get_connection(db_path) as conn:
         existing_rows = conn.execute(
@@ -185,6 +375,14 @@ def sync_notes_keyword_index(
                 continue
 
             seen_ids.add(note_id)
+            acct_key = str(note.get("account_id") or note.get("account") or "")
+            folder_id = str(note.get("folder_id") or "")
+            folder_path = (
+                folder_path_by_id.get((acct_key, folder_id))
+                or folder_path_by_name.get((acct_key, folder))
+                or f"/{folder}"
+            )
+            note = {**note, "folder_path": folder_path}
             locked = bool(note.get("password_protected"))
             content_text = note_text(note)
             attached = note_has_attachments(note)
@@ -221,18 +419,19 @@ def sync_notes_keyword_index(
             conn.execute(
                 """
                 INSERT OR REPLACE INTO notes (
-                    id, account, account_id, folder, folder_id, title,
+                    id, account, account_id, folder, folder_id, folder_path, title,
                     content, created_at, modified_at, source_hash,
                     has_attachments, attachment_count, locked, indexed_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     note_id,
                     str(note.get("account") or ""),
                     str(note.get("account_id") or ""),
                     folder,
-                    str(note.get("folder_id") or ""),
+                    folder_id,
+                    folder_path,
                     title,
                     content_text,
                     str(note.get("created") or note.get("created_at") or ""),
@@ -403,8 +602,8 @@ def get_mirrored_note(
     with get_connection(db_path) as conn:
         row = conn.execute(
             """
-            SELECT id, account, folder, title, content, modified_at,
-                   has_attachments, attachment_count, locked
+            SELECT id, account, account_id, folder, folder_id, folder_path,
+                   title, content, modified_at, has_attachments, attachment_count, locked
             FROM notes
             WHERE id = ? AND locked = 0
             """,
@@ -414,10 +613,14 @@ def get_mirrored_note(
         return None
     title = str(row["title"] or "")
     content = str(row["content"] or "")
+    folder = str(row["folder"] or "")
     return {
         "id": row["id"],
         "account": row["account"],
-        "folder": row["folder"],
+        "account_id": row["account_id"],
+        "folder": folder,
+        "folder_id": row["folder_id"],
+        "folder_path": str(row["folder_path"] or f"/{folder}"),
         "title": title,
         "content": content,
         "body": note_body_text(title, content),
@@ -436,7 +639,8 @@ def list_recent_notes(
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, account, folder, title, content, modified_at,
+            SELECT id, account, account_id, folder, folder_id, folder_path,
+                   title, content, modified_at,
                    has_attachments, attachment_count, locked
             FROM notes
             WHERE locked = 0
@@ -451,7 +655,10 @@ def list_recent_notes(
             {
                 "id": row["id"],
                 "account": row["account"],
+                "account_id": row["account_id"],
                 "folder": row["folder"],
+                "folder_id": row["folder_id"],
+                "folder_path": str(row["folder_path"] or f"/{row['folder']}"),
                 "title": row["title"],
                 "modified_at": row["modified_at"],
                 "has_attachments": bool(row["has_attachments"]),
@@ -478,7 +685,8 @@ def search_notes_keyword_chunks(
                    notes_fts.chunk_index AS chunk_index,
                    notes_fts.content AS content,
                    bm25(notes_fts) AS rank,
-                   n.account, n.folder, n.title, n.modified_at, n.created_at,
+                   n.account, n.folder, n.folder_path, n.title,
+                   n.modified_at, n.created_at,
                    n.has_attachments, n.attachment_count
             FROM notes_fts
             JOIN notes AS n ON n.id = notes_fts.note_id
@@ -494,6 +702,7 @@ def search_notes_keyword_chunks(
             "note_id": row["note_id"],
             "account": row["account"],
             "folder": row["folder"],
+            "folder_path": row["folder_path"] or f"/{row['folder']}",
             "title": row["title"],
             "chunk_index": int(row["chunk_index"]),
             "content": row["content"],
@@ -532,7 +741,7 @@ def sync_notes_vector_index(
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, account, folder, title, content, modified_at,
+            SELECT id, account, folder, folder_path, title, content, modified_at,
                    source_hash, has_attachments, attachment_count
             FROM notes
             WHERE locked = 0
@@ -551,6 +760,7 @@ def sync_notes_vector_index(
                 "note_id": row["id"],
                 "account": row["account"],
                 "folder": row["folder"],
+                "folder_path": row["folder_path"] or f"/{row['folder']}",
                 "title": title,
                 "chunk_index": idx,
                 "source_hash": row["source_hash"],
@@ -655,6 +865,8 @@ def search_notes_vector_chunks(
                     "note_id": payload["note_id"],
                     "account": payload.get("account", ""),
                     "folder": payload.get("folder", ""),
+                    "folder_path": payload.get("folder_path")
+                    or f"/{payload.get('folder', '')}",
                     "title": payload.get("title", ""),
                     "chunk_index": int(payload.get("chunk_index", 0)),
                     "content": payload.get("content", ""),
@@ -729,7 +941,7 @@ def hybrid_retrieve_notes(
         for item in ranked:
             row = conn.execute(
                 """
-                SELECT id, account, folder, title, content, modified_at,
+                SELECT id, account, folder, folder_path, title, content, modified_at,
                        has_attachments, attachment_count, locked
                 FROM notes
                 WHERE id = ?
@@ -746,6 +958,7 @@ def hybrid_retrieve_notes(
                     "note_id": row["id"],
                     "account": row["account"],
                     "folder": row["folder"],
+                    "folder_path": row["folder_path"] or f"/{row['folder']}",
                     "title": row["title"],
                     "chunk_index": int(item.get("chunk_index", 0)),
                     "content": content,
@@ -760,3 +973,75 @@ def hybrid_retrieve_notes(
             if len(verified) >= limit:
                 break
     return verified
+
+
+def list_folder_notes(
+    *,
+    account_id: str = "",
+    account: str = "",
+    folder_id: str = "",
+    limit: int = 300,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict:
+    """List live mirrored notes directly in one folder, or all in an account."""
+    init_notes_db(db_path)
+    safe_limit = max(1, min(int(limit), 1000))
+    clauses = ["locked = 0"]
+    params: list[object] = []
+    clean_account_id = (account_id or "").strip()
+    clean_account = (account or "").strip()
+    if clean_account_id:
+        clauses.append("account_id = ?")
+        params.append(clean_account_id)
+    elif clean_account:
+        clauses.append("account = ?")
+        params.append(clean_account)
+    else:
+        return {"notes": [], "total_count": 0, "truncated": False}
+    clean_folder_id = (folder_id or "").strip()
+    if clean_folder_id:
+        clauses.append("folder_id = ?")
+        params.append(clean_folder_id)
+    excluded = sorted(EXCLUDED_FOLDERS)
+    placeholders = ",".join("?" for _ in excluded)
+    clauses.append(f"LOWER(folder) NOT IN ({placeholders})")
+    params.extend(excluded)
+    where_sql = " AND ".join(clauses)
+    with get_connection(db_path) as conn:
+        total = conn.execute(
+            f"SELECT COUNT(*) AS n FROM notes WHERE {where_sql}",
+            params,
+        ).fetchone()["n"]
+        rows = conn.execute(
+            f"""
+            SELECT id, account, account_id, folder, folder_id, folder_path,
+                   title, content, modified_at,
+                   has_attachments, attachment_count
+            FROM notes
+            WHERE {where_sql}
+            ORDER BY modified_at DESC, title COLLATE NOCASE ASC
+            LIMIT ?
+            """,
+            [*params, safe_limit],
+        ).fetchall()
+    notes = [
+        {
+            "id": row["id"],
+            "account": row["account"],
+            "account_id": row["account_id"],
+            "folder": row["folder"],
+            "folder_id": row["folder_id"],
+            "folder_path": str(row["folder_path"] or f"/{row['folder']}"),
+            "title": row["title"],
+            "modified_at": row["modified_at"],
+            "has_attachments": bool(row["has_attachments"]),
+            "attachment_count": int(row["attachment_count"] or 0),
+            "excerpt": excerpt(row["content"] or "", 180),
+        }
+        for row in rows
+    ]
+    return {
+        "notes": notes,
+        "total_count": int(total or 0),
+        "truncated": int(total or 0) > len(notes),
+    }

@@ -127,8 +127,16 @@ include it. The language model never talks to MCP directly.
   mirror. The backend stays up and records the error if Notes/MCP is
   unavailable.
 - **Accounts and folders:** all accounts and folders are traversed, including
-  nested folders. Folders named `Recently Deleted` and `Second Brain Trash` are
-  excluded from the mirror and never searched.
+  nested folders and empty folders. Folders named `Recently Deleted` and
+  `Second Brain Trash` are excluded from the mirror and never searched. The
+  **Apple Notes** tab shows accounts as roots with nested folders using exact
+  names and unencoded paths such as `/Notes/Hall` and
+  `/X% Mahesh/Job-Center/11th Sept - face to face Jackie`. Counts are direct
+  note counts. Clicking a folder shows only notes directly in that folder;
+  clicking an account root shows all notes in the account. Selecting a note or
+  folder expands only its account/folder chain, and manual expansion is
+  temporary. Folder actions stay read-only (no create/rename/move/delete folder
+  automation).
 - **Locked notes:** password-protected notes are skipped before reading their
   bodies, counted separately as **Locked (not indexed)**, and never stored. The
   Notes password is never requested or stored. Unlock a note in Notes.app and
@@ -136,41 +144,59 @@ include it. The language model never talks to MCP directly.
   unable to access some locked notes even after unlocking.
 - **Attachments:** originals stay in Notes. v1 indexes text, checklists, and
   tables; inline base64 image data is stripped before mirroring. Notes with
-  attachments are flagged **has attachments**, their current body is shown
-  read-only in the **Apple Notes** tab, and full-body edits/appends are blocked
-  with an explanation so images/PDFs are not stripped. OCR and PDF extraction
-  are deferred.
+  attachments are flagged **has attachments**. Attachment notes support only
+  text-segment edits around fixed attachment placeholders (for example
+  `[Image: gate.png]` or `[PDF: ...]`) when
+  `NOTES_ATTACHMENT_EDITS_ENABLED=true`. The browser never receives raw
+  attachment markup or base64. Attachments cannot be added, removed,
+  reordered, or moved, and title/folder stay unchanged for attachment notes in
+  this version. Text-only replace/append modes remain blocked on attachment
+  notes. If attachment preservation cannot be verified, the note stays
+  read-only rather than risk loss. OCR and PDF extraction are deferred.
 - **Chat scope and citations:** the Local AI Chat selector defaults to
   `Projects` and also offers `Notes` and `Both`. Deterministic phrases such as
   "In my notes..." or "Check Apple Notes..." switch a Projects-default turn to
   Notes. If a Projects query finds no project matches, the app offers to check
   Apple Notes without reading them only when the Notes mirror has indexed
   notes. Note content is treated as untrusted reference data, and citations
-  look like `[Source: Apple Notes / <account> / <folder> / <note title>]`.
-- **Approval-gated writes:** on the **Apple Notes** tab, select an indexed note
-  to load and display its current body (without duplicating the title heading),
-  then prepare an **Edit current body (replace)**, **Append to current body**,
-  or **Move Selected Note to Trash** proposal, or prepare a new note under
-  **Add a New Apple Note**. Nothing reaches `Notes.app` until you approve the
-  preview on **Pending Approvals**. Edit proposals replace the full body;
-  append proposals keep the current body, add the supplied text after it, and
-  preview both the added text and final full body. Proposals store a SHA-256
-  payload hash, are single-use, re-check the live note baseline for
-  edits/appends/moves, refuse stale edits, locked notes, and notes with
-  attachments, and count toward the pending badge. Delete never permanently
-  deletes: it moves to Apple's `Recently Deleted` folder, or creates/uses
+  look like
+  `[Source: Apple Notes / <account> · <folder path> / <note title>]`.
+- **Approval-gated writes:** on the **Apple Notes** tab, pick a folder or note
+  from the tree. The note header shows the account separately from the folder
+  path, such as `iCloud · /Notes/Hall`. Text-only notes support **Edit current
+  body (replace)**, **Append to current body**, **Move Selected Note to
+  Trash**, and new notes under **Add a New Apple Note** (defaulting to the
+  selected folder and showing full account + path). Attachment notes show
+  sequence-preserving text segment editors plus locked attachment labels, and
+  create an attachment-safe proposal with text before/after, baseline
+  fingerprint, attachment digests, target path, and placeholder preview; raw
+  attachment data is never stored in the proposal. Nothing reaches `Notes.app`
+  until you approve the preview on **Pending Approvals**. Proposals store a
+  SHA-256 payload hash, are single-use, re-check the live note baseline, and
+  refuse stale edits, moved notes, changed attachments, locked notes, and
+  disabled attachment editing. Before an attachment write, approval verifies
+  and writes a private snapshot to
+  `second-brain-data/note_snapshots/<approval_id>.json` (`0600`), writes via
+  the HTML replacement tool, reads the note back, and verifies text, title,
+  folder, attachment metadata, raw markup, and order. On failure it restores
+  the snapshot and verifies the restore; if verification or restore cannot be
+  completed the proposal is marked `failed`. Delete never permanently deletes:
+  it moves to Apple's `Recently Deleted` folder, or creates/uses
   `Second Brain Trash` in the same account as fallback. Notes already in either
   trash folder are refused. After an approved change, use **Refresh Notes** to
   reload the mirror and editor.
-- **Configuration:** `config.env` sets `NOTES_ENABLED=true` and
-  `NOTES_SYNC_INTERVAL_MINUTES=15`, with optional `NOTES_MCP_COMMAND`
+- **Configuration:** `config.env` sets `NOTES_ENABLED=true`,
+  `NOTES_SYNC_INTERVAL_MINUTES=15`, and
+  `NOTES_ATTACHMENT_EDITS_ENABLED=false`, with optional `NOTES_MCP_COMMAND`
   (default uses the running Python interpreter, `python -m backend.notes_server`).
-  Test/one-off overrides
-  use `SB_NOTES_ENABLED`, `SB_NOTES_MCP_COMMAND`,
-  `SB_NOTES_SYNC_INTERVAL_MINUTES`, and `SB_NOTES_MCP_TIMEOUT_SECONDS`
-  (default timeout 900 seconds). Set `NOTES_ENABLED=false` and restart to
-  disable Notes indexing/chat. Isolated tests set Notes disabled by default
-  and use `tests/fake_notes_mcp.py`.
+  Test/one-off overrides use `SB_NOTES_ENABLED`, `SB_NOTES_MCP_COMMAND`,
+  `SB_NOTES_SYNC_INTERVAL_MINUTES`, `SB_NOTES_MCP_TIMEOUT_SECONDS` (default
+  timeout 900 seconds), and `SB_NOTES_ATTACHMENT_EDITS_ENABLED`. Set
+  `NOTES_ENABLED=false` and restart to disable Notes indexing/chat. Keep
+  `NOTES_ATTACHMENT_EDITS_ENABLED=false` until isolated tests are green and a
+  live disposable attachment test in `Second Brain Test` passes after a
+  verified backup; when false, attachment notes stay read-only. Isolated tests
+  set Notes disabled by default and use `tests/fake_notes_mcp.py`.
 - **Opt-in live read-only audit:** after taking and verifying a backup, run
   `.venv/bin/python tests/e2e/live_notes_audit.py --yes` for a read-only MCP
   status/tools audit, or add `--export` for aggregate export checks (counts,
@@ -187,19 +213,28 @@ include it. The language model never talks to MCP directly.
   in the Notes tab; the rest of the app remains healthy. Full Disk Access is
   only needed later if attachment file reading is added (not part of v1).
 - **Safe test-folder write procedure (manual, opt-in):** never run write
-  checks against personal notes. Create a dedicated folder named
-  `Second Brain Test` in a selected account in Notes.app, then use the
-  **Apple Notes** tab to propose a new synthetic note there (for example title
-  `Second Brain test note`) and approve it on **Pending Approvals**. Confirm the
-  note exists in Notes.app, refresh, select the note in **Apple Notes** to
-  confirm its current body loads, then propose a replace edit and an append
-  with clearly synthetic text and approve both. To verify the trash path,
-  propose moving the test note to trash from the selected-note section and
-  approve it, then confirm it appears under `Recently Deleted` (or
-  `Second Brain Trash`) and disappears from the mirror after **Refresh Notes**.
-  Restore it from `Recently Deleted` manually if desired. Do not approve
-  proposals targeting real notes, do not run automated write tests against real
-  Apple Notes, and make sure a recent snapshot exists under `backup/` first.
+  checks against personal notes. Make sure a recent verified snapshot exists
+  under `backup/`. Create a dedicated folder named `Second Brain Test` in a
+  selected account in Notes.app, then use the **Apple Notes** tab to propose a
+  new synthetic note there (for example title `Second Brain test note`) and
+  approve it on **Pending Approvals**. Confirm the note exists in Notes.app,
+  refresh, select the note in **Apple Notes** to confirm its current body
+  loads, then propose a replace edit and an append with clearly synthetic text
+  and approve both. To verify the trash path, propose moving the test note to
+  trash from the selected-note section and approve it, then confirm it appears
+  under `Recently Deleted` (or `Second Brain Trash`) and disappears from the
+  mirror after **Refresh Notes**. Restore it from `Recently Deleted` manually
+  if desired. For attachment-safe edits, only after a verified backup and green
+  isolated tests create a disposable synthetic note in `Second Brain Test` with
+  one image or PDF and text before/after it, enable
+  `NOTES_ATTACHMENT_EDITS_ENABLED=true` temporarily, and edit only the text
+  segments. Confirm in Notes.app that the attachment is byte-for-byte intact in
+  the same position and that the snapshot exists under
+  `second-brain-data/note_snapshots/`. If identity, order, or metadata cannot
+  be confirmed, restore the synthetic note from the snapshot, leave the flag
+  false, and keep attachment notes read-only. Do not approve proposals
+  targeting real notes, do not run automated write tests against real Apple
+  Notes, and keep live writes limited to `Second Brain Test`.
 
 ### Logs
 
@@ -359,6 +394,7 @@ suite (`tests/test_backup_restore.py`) performs this round trip on every run.
 | Apple Notes tab shows a connection error | Run `bash scripts/ops.sh notes check`, allow Automation access for Notes.app in System Settings > Privacy & Security, then click **Refresh Notes**. Check `second-brain-data/logs/backend.err.log` for AppleScript errors |
 | Apple Notes refresh times out | Large accounts can take a while; the default MCP timeout is 900 seconds (`SB_NOTES_MCP_TIMEOUT_SECONDS`). Confirm `bash scripts/ops.sh notes status` works and that Notes.app is unlocked/available, then retry **Refresh Notes** |
 | Locked notes are counted but not searchable | Expected: locked notes are skipped and never read/stored. Unlock them in Notes.app and refresh; automation may still refuse some locked notes |
-| Note edit is blocked as having attachments | Expected: v1 blocks full-body edits on notes with images/PDFs so attachments are not stripped. Edit that note directly in Notes.app. OCR/PDF extraction is deferred |
+| Note edit is blocked as having attachments | Expected: text-only replace/append modes refuse notes with images/PDFs. Use the attachment-safe segmented editor when `NOTES_ATTACHMENT_EDITS_ENABLED=true`; when false or when verification is unavailable, the note stays read-only. Structural attachment changes and OCR/PDF extraction are deferred |
+| Apple Notes attachment edit is unavailable or failed | Check `NOTES_ATTACHMENT_EDITS_ENABLED` and backend logs. A failed verification/rollback marks the proposal `failed` and keeps any snapshot under `second-brain-data/note_snapshots/`; inspect Notes.app and the snapshot before retrying. Keep the flag false if preservation cannot be confirmed |
 | Notes chat says mirror is stale | Leave the backend running for the 15-minute sync, click **Refresh Notes**, or ask a Notes-scoped question (it refreshes stale mirrors before searching). Check the Notes tab error if refresh fails |
 | `bash scripts/ops.sh notes status` prompts for permission | Allow the automation prompt for the Python process/terminal; tests use the fake MCP server and never touch real Notes |

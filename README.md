@@ -33,15 +33,22 @@ you explicitly approve a public web search query.
 - **Brain Dump** - capture long, unstructured notes into a project as
   timestamped Markdown that immediately becomes searchable.
 - **Apple Notes integration** - a bundled local stdio MCP server mirrors Apple
-  Notes through AppleScript into the same local search stack. Chat can search
+  Notes through AppleScript into the same local search stack. The **Apple
+  Notes** tab mirrors the nested Notes.app account/folder tree, including
+  empty folders and exact folder names, with direct-note folder counts. Click a
+  folder for only its direct notes, or an account root for all notes in that
+  account. Folder actions stay read-only. New note proposals default to the
+  selected folder and show the full account and path. Chat can search
   `Projects` (default), `Notes`, or `Both`, with deterministic phrases such as
   "In my notes..." and citations like
-  `[Source: Apple Notes / iCloud / Notes / Title]`. Locked notes are skipped and
-  counted, notes with attachments are flagged, and create/edit/append/delete
-  writes require approval. The **Apple Notes** tab loads the selected note's
-  current body so you can edit it, append new text, or move it to trash, with
-  attachment notes kept read-only for edits. Delete moves to `Recently Deleted`
-  or `Second Brain Trash`, never permanent deletion.
+  `[Source: Apple Notes / iCloud · /Notes / Title]`. Locked notes are skipped
+  and counted, notes with attachments are flagged, and create/edit/append/delete
+  writes require approval. Text-only notes support replace and append edits;
+  attachment notes support approval-gated text edits around fixed attachment
+  placeholders when `NOTES_ATTACHMENT_EDITS_ENABLED=true`, with a verified
+  snapshot and read-back check, and stay read-only while disabled or
+  unverifiable. Title and folder stay fixed for attachment notes. Delete moves
+  to `Recently Deleted` or `Second Brain Trash`, never permanent deletion.
 - **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
   semantic vectors (Ollama embeddings), fuses results with Reciprocal Rank
   Fusion, and answers with citations to the exact source files.
@@ -119,7 +126,8 @@ Key backend modules:
 | `backend/notes_server.py` | Local AppleScript MCP server for Apple Notes |
 | `backend/notes_index.py` | Notes mirror, FTS5/Qdrant indexes, hybrid retrieval |
 | `backend/notes_service.py` | Notes sync scheduling/status/staleness |
-| `backend/notes_approvals.py` | Approval-gated Apple Notes create/edit/append/delete |
+| `backend/notes_approvals.py` | Approval-gated Apple Notes create/edit/append/attachment-text/delete, snapshots, read-back checks |
+| `backend/notes_attachment_edit.py` | Attachment-safe HTML parser/renderer, placeholders, and raw/metadata digests |
 | `backend/notes_text.py` | Apple Notes HTML to searchable text conversion |
 | `backend/config.py` | Single-source model/Ollama/Notes configuration |
 
@@ -194,11 +202,12 @@ OLLAMA_EMBED_MODEL=nomic-embed-text
 OLLAMA_VISION_MODEL=qwen3-vl:8b
 NOTES_ENABLED=true
 NOTES_SYNC_INTERVAL_MINUTES=15
+NOTES_ATTACHMENT_EDITS_ENABLED=false
 ```
 
 Apple Notes test overrides use `SB_NOTES_ENABLED`,
-`SB_NOTES_MCP_COMMAND`, `SB_NOTES_SYNC_INTERVAL_MINUTES`, and
-`SB_NOTES_MCP_TIMEOUT_SECONDS`.
+`SB_NOTES_MCP_COMMAND`, `SB_NOTES_SYNC_INTERVAL_MINUTES`,
+`SB_NOTES_MCP_TIMEOUT_SECONDS`, and `SB_NOTES_ATTACHMENT_EDITS_ENABLED`.
 
 Resolution order is: real environment variable > `config.env` > built-in
 default. The backend, evals, live smoke test, and `scripts/ops.sh` all read the
@@ -297,10 +306,16 @@ python tests/e2e/live_notes_audit.py --yes
   or stored.
 - **Approval-gated Apple Notes writes:** create/edit/append/delete proposals
   are pending until approved, payload SHA-256 bound, single-use, and reject
-  stale edits, locked notes, notes with attachments, and delete targets already
-  in a trash folder. Edit replaces the full body and append preserves the
-  current body before adding text; approvals preview the final body. Delete
-  only moves to `Recently Deleted` or `Second Brain Trash`.
+  stale edits, locked notes, and delete targets already in a trash folder.
+  Text-only notes support full-body replace and append; attachment notes
+  support text-segment edits around fixed attachment placeholders only when
+  `NOTES_ATTACHMENT_EDITS_ENABLED=true`, with title and folder unchanged. Before
+  an attachment write the approval saves a private `0600` snapshot under
+  `second-brain-data/note_snapshots/`, then reads back and verifies text,
+  title, folder, attachment metadata/markup/order, and restores the snapshot on
+  failure. If preservation cannot be verified the note stays read-only or the
+  proposal is marked `failed`. Delete only moves to `Recently Deleted` or
+  `Second Brain Trash`.
 - **Prompt-injection awareness:** retrieved note content and public search
   results are treated as untrusted reference data in system prompts.
 
@@ -333,8 +348,9 @@ requirements-dev.txt  Test/dev dependencies
 ## Roadmap
 
 - Optional OCR/PDF attachment indexing (deferred for Apple Notes; v1 indexes
-  note text, checklists, and tables and blocks full-body edits on notes with
-  attachments).
+  note text, checklists, and tables. Attachment notes support gated,
+  placeholder-preserving text edits; structural attachment changes are not
+  supported).
 - Optional observability dashboard (OpenTelemetry + local LGTM stack), agreed
   but deferred.
 

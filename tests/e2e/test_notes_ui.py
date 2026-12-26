@@ -54,7 +54,7 @@ def _refresh_notes(page) -> None:
     )
 
 
-def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
+def test_notes_tab_tree_folders_refresh_and_proposals(page, stack) -> None:
     setup_account(page, stack.frontend_url)
     _refresh_notes(page)
 
@@ -67,22 +67,91 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
     expect(panel.get_by_text("Total Notes")).to_be_visible()
     expect(panel.get_by_text("Locked (not indexed)")).to_be_visible()
     expect(panel.get_by_text("Notes with Attachments", exact=True)).to_be_visible()
-    expect(panel.get_by_text("Accounts: iCloud, Google")).to_be_visible()
-    expect(panel.get_by_text("Recent Apple Notes (read-only)")).to_be_visible()
-    expect(panel.get_by_text("Garden Plans", exact=True).first).to_be_visible(
+    expect(
+        panel.get_by_role("button", name="iCloud (5)", exact=True)
+    ).to_be_visible()
+    expect(
+        panel.get_by_role("button", name="Google (1)", exact=True)
+    ).to_be_visible()
+    expect(panel.get_by_text("Recent Apple Notes (read-only)")).to_have_count(0)
+
+    # The tree shows accounts and nested folders, including empty ones, with
+    # exact names and direct-note counts.
+    expect(panel.get_by_role("button", name="Notes (3)", exact=True)).to_be_visible(
         timeout=20_000
     )
-    expect(panel.get_by_text("Photo Note - has attachments")).to_be_visible()
+    expect(panel.get_by_role("button", name="Empty (0)", exact=True)).to_be_visible()
     expect(
-        panel.get_by_text(re.compile("Use sheep wool insulation")).first
+        panel.get_by_role("button", name="X% Mahesh (0)", exact=True)
     ).to_be_visible()
-    # Locked Notes content and Recently Deleted notes are never surfaced.
-    expect(panel).not_to_contain_text("Old Draft")
-    expect(panel).not_to_contain_text("Locked Diary")
-    expect(panel.get_by_text("Locked Diary", exact=True)).to_have_count(0)
 
-    # Create proposal is prepared through the approval gate, not written yet.
+    # Account root lists all live account notes with full unencoded folder paths.
+    interview_label = re.compile(
+        r"^Interview Notes · \x2fX% Mahesh\x2fJob-Center\x2f"
+        r"11th Sept - face to face Jackie"
+    )
+    interview_button = panel.get_by_role("button", name=interview_label)
+    expect(interview_button).to_be_visible(timeout=20_000)
+    expect(
+        panel.get_by_role("button", name=re.compile(r"^Hall Note · \x2fNotes\x2fHall"))
+    ).to_be_visible()
+    expect(panel).not_to_contain_text("Locked Diary")
+    expect(panel).not_to_contain_text("Old Draft")
+
+    # Selecting a nested note expands only its account and folder chain.
+    interview_button.click()
+    deep_path = "/X% Mahesh/Job-Center/11th Sept - face to face Jackie"
+    expect(
+        panel.get_by_role("heading", name=deep_path, exact=True)
+    ).to_be_visible(timeout=20_000)
+    expect(
+        panel.get_by_text(re.compile(r"iCloud · \x2fX% Mahesh\x2fJob-Center\x2f"))
+    ).to_be_visible()
+    expect(
+        panel.get_by_role("button", name="Job-Center (0)", exact=True)
+    ).to_be_visible()
+    expect(
+        panel.get_by_role(
+            "button",
+            name="11th Sept - face to face Jackie (1)",
+            exact=True,
+        )
+    ).to_be_visible()
+    expect(
+        panel.get_by_role("button", name="Hall (1)", exact=True)
+    ).to_have_count(0)
+
+    # Clicking a folder shows only its direct notes, not descendant notes.
+    panel.get_by_role("button", name="Notes (3)", exact=True).click()
+    expect(
+        panel.get_by_role("heading", name="/Notes", exact=True)
+    ).to_be_visible(timeout=20_000)
+    expect(
+        panel.get_by_role("button", name=re.compile(r"^Garden Plans · \x2fNotes"))
+    ).to_be_visible()
+    expect(
+        panel.get_by_role("button", name=re.compile(r"^Photo Note · 1 attachment"))
+    ).to_be_visible()
+    expect(
+        panel.get_by_role("button", name=re.compile(r"^Hall Note"))
+    ).to_have_count(0)
+    expect(panel.get_by_role("button", name="Hall (1)", exact=True)).to_be_visible()
+
+    panel.get_by_role("button", name="Hall (1)", exact=True).click()
+    expect(
+        panel.get_by_role("heading", name="/Notes/Hall", exact=True)
+    ).to_be_visible(timeout=20_000)
+    expect(
+        panel.get_by_role("button", name=re.compile(r"^Hall Note · \x2fNotes\x2fHall"))
+    ).to_be_visible()
+    expect(
+        panel.get_by_role("button", name=re.compile(r"^Garden Plans"))
+    ).to_have_count(0)
+
+    # New note defaults to the selected folder and approval shows account + path.
     _open_expander(page, "Propose New Apple Note")
+    folder_select = panel.get_by_role("combobox", name="Account / Folder")
+    expect(folder_select).to_have_value("iCloud · /Notes/Hall", timeout=20_000)
     page.get_by_role("textbox", name="New note title", exact=True).fill("Notes UI Proposal")
     page.get_by_role("textbox", name="New note content", exact=True).fill("First line\nSecond line")
     page.get_by_role("button", name="Propose New Note").click()
@@ -105,7 +174,10 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
     )
     expect(approvals.get_by_text("Create Apple Note")).to_be_visible()
     expect(
-        approvals.get_by_text("Apple Notes / iCloud / Notes / Notes UI Proposal")
+        approvals.get_by_text(
+            "Apple Notes / iCloud · /Notes/Hall / Notes UI Proposal",
+            exact=True,
+        )
     ).to_be_visible()
     expect(approvals.get_by_text("First line", exact=False)).to_be_visible()
     approvals.get_by_role("button", name="Approve Apple Notes Change").click()
@@ -124,8 +196,25 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
             re.compile("Approved and executed Apple Notes change \\(note_create\\)")
         )
     ).to_be_visible(timeout=20_000)
+    created_note = next(
+        note
+        for note in _read_notes_state(stack)["notes"]
+        if note["title"] == "Notes UI Proposal"
+    )
+    assert created_note["folder_id"] == "folder-hall"
+
     # Delete proposal shows recoverable destinations and reject leaves note intact.
     open_tab(page, "Apple Notes")
+    panel = _notes_panel(page)
+    panel.get_by_role("button", name="Notes (3)", exact=True).click()
+    garden_button = panel.get_by_role(
+        "button", name=re.compile(r"^Garden Plans · \x2fNotes")
+    )
+    expect(garden_button).to_be_visible(timeout=20_000)
+    garden_button.click()
+    expect(
+        panel.get_by_role("textbox", name="Edit current body", exact=True)
+    ).to_be_visible(timeout=20_000)
     _open_expander(page, "Move Selected Note to Trash")
     page.get_by_role("button", name="Propose Note Delete").click()
     expect(
@@ -141,6 +230,12 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
     expect(approvals.get_by_text("Move Apple Note to Trash")).to_be_visible(
         timeout=20_000
     )
+    expect(
+        approvals.get_by_text(
+            "Apple Notes / iCloud · /Notes / Garden Plans",
+            exact=True,
+        )
+    ).to_be_visible()
     expect(
         approvals.get_by_text(
             "Apple Notes / iCloud / Recently Deleted (fallback: Second Brain Trash in iCloud)",
@@ -178,10 +273,19 @@ def test_notes_tab_loads_current_body_edit_append_and_reloads_after_refresh(
     expect(
         panel.get_by_text("Amend an Apple Note (requires approval)")
     ).to_be_visible(timeout=20_000)
-    note_select = panel.get_by_role(
-        "combobox", name="Select an Apple Note to view or amend"
-    )
-    expect(note_select).to_have_value(re.compile("Garden Plans"), timeout=20_000)
+    expect(
+        panel.get_by_role("button", name="Notes (3)", exact=True)
+    ).to_be_visible(timeout=20_000)
+    panel.get_by_role("button", name="Notes (3)", exact=True).click()
+    expect(
+        panel.get_by_role("heading", name="/Notes", exact=True)
+    ).to_be_visible(timeout=20_000)
+    panel.get_by_role(
+        "button", name=re.compile(r"^Garden Plans · \x2fNotes")
+    ).click()
+    expect(
+        panel.get_by_text(re.compile(r"iCloud · \x2fNotes \| modified"))
+    ).to_be_visible(timeout=20_000)
     current_editor = panel.get_by_role(
         "textbox", name="Edit current body", exact=True
     )
@@ -308,6 +412,101 @@ def test_notes_tab_loads_current_body_edit_append_and_reloads_after_refresh(
     assert statuses == ["executed", "executed"]
 
 
+def test_notes_attachment_safe_edit_ui_snapshot_and_verification(page, stack) -> None:
+    setup_account(page, stack.frontend_url)
+    _refresh_notes(page)
+
+    panel = _notes_panel(page)
+    panel.get_by_role("button", name="Notes (3)", exact=True).click()
+    expect(
+        panel.get_by_role("heading", name="/Notes", exact=True)
+    ).to_be_visible(timeout=20_000)
+    panel.get_by_role(
+        "button", name=re.compile(r"^Photo Note · 1 attachment\(s\) · \x2fNotes")
+    ).click()
+
+    expect(
+        panel.get_by_text(
+            "Attachments are locked in place. Edit only the text segments; "
+            "images and PDFs stay untouched."
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(panel.get_by_text("Locked attachments: [Image: gate.png]")).to_be_visible()
+    expect(panel.get_by_text("Locked position: [Image: gate.png]")).to_be_visible()
+    expect(panel).not_to_contain_text("AAAA")
+    expect(panel).not_to_contain_text("data:image")
+
+    segment_one = panel.get_by_role("textbox", name="Text segment 1", exact=True)
+    segment_two = panel.get_by_role("textbox", name="Text segment 2", exact=True)
+    expect(segment_one).to_have_value("Oak gate measurement 900mm", timeout=20_000)
+    expect(segment_two).to_have_value("")
+    segment_one.fill("Oak gate measurement 950mm")
+    segment_two.fill("Installed by the hall door.")
+    panel.get_by_role("button", name="Propose Attachment-Safe Edit").click()
+    expect(
+        page.get_by_text(
+            "Prepared Apple Notes attachment-safe edit proposal. Review it in "
+            "Pending Approvals."
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("tab", name="Pending Approvals (1)")).to_be_visible(
+        timeout=20_000
+    )
+
+    open_tab(page, "Pending Approvals")
+    approvals = page.get_by_role("tabpanel", name=re.compile("^Pending Approvals"))
+    expect(
+        approvals.get_by_text("Edit Apple Note Text (Attachments Fixed)")
+    ).to_be_visible(timeout=20_000)
+    expect(
+        approvals.get_by_text("Apple Notes / iCloud · /Notes / Photo Note", exact=True)
+    ).to_be_visible()
+    expect(
+        approvals.get_by_text(
+            "Attachments unchanged and fixed in position (1): [Image: gate.png]",
+            exact=True,
+        )
+    ).to_be_visible()
+    expect(approvals).not_to_contain_text("AAAA")
+    expect(approvals).not_to_contain_text("data:image")
+    approvals.get_by_role("button", name="Approve Apple Notes Change").click()
+    _wait_until(
+        lambda: any(
+            note["id"] == "x-coredata://fake/ICNote/photo-note"
+            and "Oak gate measurement 950mm" in note["body_html"]
+            and "Installed by the hall door." in note["body_html"]
+            and '<img src="data:image/png;base64,AAAA">' in note["body_html"]
+            for note in _read_notes_state(stack)["notes"]
+        ),
+        message="approved attachment-safe Apple Note edit updated fake Notes state",
+    )
+    expect(page.get_by_role("tab", name="Pending Approvals (0)")).to_be_visible(
+        timeout=20_000
+    )
+    photo = next(
+        note
+        for note in _read_notes_state(stack)["notes"]
+        if note["id"] == "x-coredata://fake/ICNote/photo-note"
+    )
+    assert photo["attachments"] == [{"name": "gate.png", "id": "att-1"}]
+    assert photo["body_html"].count("<img") == 1
+    assert photo["body_html"].index("<img") < photo["body_html"].index(
+        "Installed by the hall door."
+    )
+
+    snapshots_dir = stack.data_dir / "note_snapshots"
+    snapshots = list(snapshots_dir.glob("*.json"))
+    assert len(snapshots) == 1
+    assert (snapshots[0].stat().st_mode & 0o777) == 0o600
+    snapshot = json.loads(snapshots[0].read_text(encoding="utf-8"))
+    assert snapshot["raw_body_html"].count('<img src="data:image/png;base64,AAAA">') == 1
+    with sqlite3.connect(stack.data_dir / "second_brain.db") as conn:
+        status = conn.execute(
+            "SELECT status FROM approval_requests WHERE action_type = 'note_update'"
+        ).fetchone()[0]
+    assert status == "executed"
+
+
 def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack) -> None:
     setup_account(page, stack.frontend_url)
     _refresh_notes(page)
@@ -332,7 +531,7 @@ def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack
     expect(
         chat_panel.get_by_text(
             "Use sheep wool insulation for the garden. "
-            "[Source: Apple Notes / iCloud / Notes / Garden Plans]"
+            "[Source: Apple Notes / iCloud · /Notes / Garden Plans]"
         )
     ).to_be_visible(timeout=20_000)
     expect(
@@ -340,7 +539,7 @@ def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack
     ).to_be_visible(timeout=20_000)
     expect(
         chat_panel.locator("li").filter(
-            has_text="Apple Notes / iCloud / Notes / Garden Plans"
+            has_text="Apple Notes / iCloud · /Notes / Garden Plans"
         )
     ).to_be_visible()
 
@@ -357,7 +556,7 @@ def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack
     send_chat(page, "What gate measurements were in my notes?")
     expect(
         chat_panel.locator("li").filter(
-            has_text="Apple Notes / iCloud / Notes / Photo Note"
+            has_text="Apple Notes / iCloud · /Notes / Photo Note"
         )
     ).to_be_visible(timeout=20_000)
     expect(
