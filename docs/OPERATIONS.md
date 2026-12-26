@@ -132,11 +132,13 @@ include it. The language model never talks to MCP directly.
   **Apple Notes** tab shows accounts as roots with nested folders using exact
   names and unencoded paths such as `/Notes/Hall` and
   `/X% Mahesh/Job-Center/11th Sept - face to face Jackie`. Counts are direct
-  note counts. Clicking a folder shows only notes directly in that folder;
-  clicking an account root shows all notes in the account. Selecting a note or
-  folder expands only its account/folder chain, and manual expansion is
-  temporary. Folder actions stay read-only (no create/rename/move/delete folder
-  automation).
+  note counts. The full account and folder tree starts expanded so nested
+  folders are visible immediately, including folders with zero direct notes;
+  accounts and folders can be collapsed and reopened with their chevron
+  buttons. Selecting a note or folder expands its account/folder chain without
+  collapsing other branches. Clicking a folder shows only notes directly in
+  that folder; clicking an account root shows all notes in the account. Folder
+  actions stay read-only (no create/rename/move/delete folder automation).
 - **Locked notes:** password-protected notes are skipped before reading their
   bodies, counted separately as **Locked (not indexed)**, and never stored. The
   Notes password is never requested or stored. Unlock a note in Notes.app and

@@ -75,15 +75,36 @@ def test_notes_tab_tree_folders_refresh_and_proposals(page, stack) -> None:
     ).to_be_visible()
     expect(panel.get_by_text("Recent Apple Notes (read-only)")).to_have_count(0)
 
-    # The tree shows accounts and nested folders, including empty ones, with
-    # exact names and direct-note counts.
+    # The tree shows accounts and all nested folders expanded by default,
+    # including empty ones, with exact names and direct-note counts.
     expect(panel.get_by_role("button", name="Notes (3)", exact=True)).to_be_visible(
         timeout=20_000
     )
+    expect(panel.get_by_role("button", name="Hall (1)", exact=True)).to_be_visible()
     expect(panel.get_by_role("button", name="Empty (0)", exact=True)).to_be_visible()
     expect(
         panel.get_by_role("button", name="X% Mahesh (0)", exact=True)
     ).to_be_visible()
+    expect(panel.get_by_role("button", name="Job-Center (0)", exact=True)).to_be_visible()
+    expect(
+        panel.get_by_role(
+            "button",
+            name="11th Sept - face to face Jackie (1)",
+            exact=True,
+        )
+    ).to_be_visible()
+
+    # A folder toggle collapses only that folder's branch and can reopen it.
+    notes_toggle = panel.locator(
+        ".st-key-note_folder_toggle_acct-icloud_folder-notes button:visible"
+    )
+    notes_toggle.click()
+    expect(panel.get_by_role("button", name="Hall (1)", exact=True)).to_have_count(0)
+    expect(
+        panel.get_by_role("button", name="11th Sept - face to face Jackie (1)", exact=True)
+    ).to_be_visible()
+    notes_toggle.click()
+    expect(panel.get_by_role("button", name="Hall (1)", exact=True)).to_be_visible()
 
     # Account root lists all live account notes with full unencoded folder paths.
     interview_label = re.compile(
@@ -98,7 +119,7 @@ def test_notes_tab_tree_folders_refresh_and_proposals(page, stack) -> None:
     expect(panel).not_to_contain_text("Locked Diary")
     expect(panel).not_to_contain_text("Old Draft")
 
-    # Selecting a nested note expands only its account and folder chain.
+    # Selecting a nested note keeps the tree expanded and shows its path.
     interview_button.click()
     deep_path = "/X% Mahesh/Job-Center/11th Sept - face to face Jackie"
     expect(
@@ -117,8 +138,9 @@ def test_notes_tab_tree_folders_refresh_and_proposals(page, stack) -> None:
             exact=True,
         )
     ).to_be_visible()
+    expect(panel.get_by_role("button", name="Hall (1)", exact=True)).to_be_visible()
     expect(
-        panel.get_by_role("button", name="Hall (1)", exact=True)
+        panel.get_by_role("button", name="Hall Note · \x2fNotes\x2fHall")
     ).to_have_count(0)
 
     # Clicking a folder shows only its direct notes, not descendant notes.
@@ -136,6 +158,7 @@ def test_notes_tab_tree_folders_refresh_and_proposals(page, stack) -> None:
         panel.get_by_role("button", name=re.compile(r"^Hall Note"))
     ).to_have_count(0)
     expect(panel.get_by_role("button", name="Hall (1)", exact=True)).to_be_visible()
+    expect(panel.get_by_role("button", name="Job-Center (0)", exact=True)).to_be_visible()
 
     panel.get_by_role("button", name="Hall (1)", exact=True).click()
     expect(

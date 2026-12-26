@@ -185,6 +185,26 @@ def notes_folder_chain_keys(
     return keys
 
 
+def notes_all_expanded_keys(
+    accounts: list[dict],
+    folders: list[dict],
+) -> list[str]:
+    """Return every account and visible folder key so the full tree shows."""
+    keys: set[str] = set()
+    for account in accounts:
+        acct_key = notes_account_key(account)
+        if acct_key:
+            keys.add(notes_account_tree_key(acct_key))
+    for folder in folders:
+        if not notes_folder_visible(folder):
+            continue
+        acct_key = str(folder.get("account_id") or folder.get("account") or "")
+        folder_id = str(folder.get("id") or folder.get("folder_id") or "")
+        if acct_key and folder_id:
+            keys.add(notes_folder_key(acct_key, folder_id))
+    return sorted(keys)
+
+
 TAB_IDS = ("files", "dump", "chat", "approvals", "notes", "trash", "backups")
 
 WORKSPACE_TAB_CSS = """
@@ -294,7 +314,7 @@ for key, default in (
     ("notes_selected_account_name", ""),
     ("notes_selected_folder_id", ""),
     ("notes_selected_note_id", ""),
-    ("notes_tree_expanded", []),
+    ("notes_tree_expanded", None),
     ("notes_attachment_view_cache", {}),
     ("notes_create_default_for", ""),
 ):
@@ -1549,11 +1569,10 @@ with tab_notes:
                 st.session_state.notes_selected_folder_id = ""
 
             if st.session_state.get("notes_tree_expanded") is None:
-                st.session_state.notes_tree_expanded = []
+                st.session_state.notes_tree_expanded = notes_all_expanded_keys(
+                    accounts, visible_folders
+                )
             expanded = set(st.session_state.get("notes_tree_expanded") or [])
-            if not expanded:
-                expanded = {notes_account_tree_key(selected_acct_key)}
-                st.session_state.notes_tree_expanded = sorted(expanded)
 
             children_by_parent: dict[str, dict[str, list[dict]]] = {}
             for acct_key, acct_folders in folders_by_account.items():
@@ -1586,9 +1605,13 @@ with tab_notes:
                     acct_children = children_by_parent.get(acct_key, {}).get("", [])
                     with acct_row[0]:
                         if acct_children:
-                            toggle_label = "▾" if acct_node_key in expanded else "▸"
                             if st.button(
-                                toggle_label,
+                                "",
+                                icon=(
+                                    ":material/keyboard_arrow_down:"
+                                    if acct_node_key in expanded
+                                    else ":material/keyboard_arrow_right:"
+                                ),
                                 key=f"note_account_toggle_{acct_key}",
                                 help="Expand or collapse account folders",
                             ):
@@ -1615,9 +1638,9 @@ with tab_notes:
                             st.session_state.notes_selected_account_name = acct_name
                             st.session_state.notes_selected_folder_id = ""
                             st.session_state.notes_selected_note_id = ""
-                            st.session_state.notes_tree_expanded = [
-                                acct_node_key
-                            ]
+                            st.session_state.notes_tree_expanded = sorted(
+                                expanded | {acct_node_key}
+                            )
                             st.rerun()
 
                     def render_folder_rows(
@@ -1638,14 +1661,19 @@ with tab_notes:
                             children = children_by_parent.get(acct_key, {}).get(
                                 fid, []
                             )
-                            spacer = min(0.035 * (depth + 1), 0.34)
+                            spacer = min(0.06 * (depth + 1), 0.32)
                             row = st.columns(
                                 [0.09, max(spacer, 0.001), max(0.9 - spacer, 0.2)]
                             )
                             with row[0]:
                                 if children:
                                     if st.button(
-                                        "▾" if fkey in expanded_now else "▸",
+                                        "",
+                                        icon=(
+                                            ":material/keyboard_arrow_down:"
+                                            if fkey in expanded_now
+                                            else ":material/keyboard_arrow_right:"
+                                        ),
                                         key=f"note_folder_toggle_{acct_key}_{fid}",
                                         help="Expand or collapse folder",
                                     ):
@@ -1678,7 +1706,8 @@ with tab_notes:
                                     st.session_state.notes_selected_folder_id = fid
                                     st.session_state.notes_selected_note_id = ""
                                     st.session_state.notes_tree_expanded = sorted(
-                                        notes_folder_chain_keys(
+                                        set(expanded_now)
+                                        | notes_folder_chain_keys(
                                             acct_key, fid, visible_folders
                                         )
                                     )
@@ -1806,7 +1835,11 @@ with tab_notes:
                                     note_folder_id
                                 )
                                 st.session_state.notes_tree_expanded = sorted(
-                                    notes_folder_chain_keys(
+                                    set(
+                                        st.session_state.get("notes_tree_expanded")
+                                        or []
+                                    )
+                                    | notes_folder_chain_keys(
                                         note_acct_key,
                                         note_folder_id,
                                         visible_folders,
