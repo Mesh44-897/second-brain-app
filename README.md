@@ -35,10 +35,13 @@ you explicitly approve a public web search query.
 - **Apple Notes integration** - a bundled local stdio MCP server mirrors Apple
   Notes through AppleScript into the same local search stack. The **Apple
   Notes** tab mirrors the nested Notes.app account/folder tree, including
-  empty folders and exact folder names, with direct-note folder counts. Click a
-  folder for only its direct notes, or an account root for all notes in that
-  account. Folder actions stay read-only. New note proposals default to the
-  selected folder and show the full account and path. Chat can search
+  empty folders and exact folder names, with direct-note folder counts. All
+  accounts and subfolders start expanded so nested folders are visible, and
+  selecting a folder or note expands its chain without collapsing other
+  branches. Click a folder for only its direct notes, or an account root for
+  all notes in that account. Folder actions stay read-only. New note proposals
+  default to the selected folder and show the full account and path. Chat can
+  search
   `Projects` (default), `Notes`, or `Both`, with deterministic phrases such as
   "In my notes..." and citations like
   `[Source: Apple Notes / iCloud · /Notes / Title]`. Locked notes are skipped
