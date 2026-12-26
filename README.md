@@ -43,12 +43,13 @@ you explicitly approve a public web search query.
   "In my notes..." and citations like
   `[Source: Apple Notes / iCloud · /Notes / Title]`. Locked notes are skipped
   and counted, notes with attachments are flagged, and create/edit/append/delete
-  writes require approval. Text-only notes support replace and append edits;
-  attachment notes support approval-gated text edits around fixed attachment
-  placeholders when `NOTES_ATTACHMENT_EDITS_ENABLED=true`, with a verified
-  snapshot and read-back check, and stay read-only while disabled or
-  unverifiable. Title and folder stay fixed for attachment notes. Delete moves
-  to `Recently Deleted` or `Second Brain Trash`, never permanent deletion.
+  writes require approval. Text-only notes support replace and append edits.
+  Attachment notes stay read-only in live Notes because the live preservation
+  test on Dec 26, 2026 found Notes AppleScript replaces or hides attachment
+  payloads on body writes; the attachment-safe segmented editor remains gated
+  behind `NOTES_ATTACHMENT_EDITS_ENABLED=false` and refuses markup without a
+  verifiable embedded payload. Delete moves to `Recently Deleted` or
+  `Second Brain Trash`, never permanent deletion.
 - **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
   semantic vectors (Ollama embeddings), fuses results with Reciprocal Rank
   Fusion, and answers with citations to the exact source files.
@@ -307,14 +308,14 @@ python tests/e2e/live_notes_audit.py --yes
 - **Approval-gated Apple Notes writes:** create/edit/append/delete proposals
   are pending until approved, payload SHA-256 bound, single-use, and reject
   stale edits, locked notes, and delete targets already in a trash folder.
-  Text-only notes support full-body replace and append; attachment notes
-  support text-segment edits around fixed attachment placeholders only when
-  `NOTES_ATTACHMENT_EDITS_ENABLED=true`, with title and folder unchanged. Before
-  an attachment write the approval saves a private `0600` snapshot under
-  `second-brain-data/note_snapshots/`, then reads back and verifies text,
-  title, folder, attachment metadata/markup/order, and restores the snapshot on
-  failure. If preservation cannot be verified the note stays read-only or the
-  proposal is marked `failed`. Delete only moves to `Recently Deleted` or
+  Text-only notes support full-body replace and append. Attachment text editing
+  stays disabled in live Notes because the live test found AppleScript does not
+  expose a verifiable embedded attachment payload; notes with attachments stay
+  read-only under `NOTES_ATTACHMENT_EDITS_ENABLED=false`. The gated path
+  requires non-null embedded data, uses a private `0600` snapshot under
+  `second-brain-data/note_snapshots/`, verifies read-back text/title/folder,
+  attachment metadata/markup/order, restores on failure, and marks failed
+  proposals `failed`. Delete only moves to `Recently Deleted` or
   `Second Brain Trash`.
 - **Prompt-injection awareness:** retrieved note content and public search
   results are treated as untrusted reference data in system prompts.
@@ -348,9 +349,9 @@ requirements-dev.txt  Test/dev dependencies
 ## Roadmap
 
 - Optional OCR/PDF attachment indexing (deferred for Apple Notes; v1 indexes
-  note text, checklists, and tables. Attachment notes support gated,
-  placeholder-preserving text edits; structural attachment changes are not
-  supported).
+  note text, checklists, and tables. Attachment notes remain read-only in live
+  Notes until a byte-preserving edit API is available; structural attachment
+  changes are not supported).
 - Optional observability dashboard (OpenTelemetry + local LGTM stack), agreed
   but deferred.
 
