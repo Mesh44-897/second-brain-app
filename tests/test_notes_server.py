@@ -94,6 +94,24 @@ def test_read_scripts_avoid_notes_property_variable_collision() -> None:
         assert "|password protected| of" not in script
 
 
+def test_update_and_delete_scripts_return_results_without_mutating_refs() -> None:
+    # Setting "contents of resultRef" fails at runtime with -10006 after the
+    # note body has already changed, leaving the approval pending on error.
+    for script in (ns.UPDATE_NOTE_SCRIPT, ns.DELETE_NOTE_SCRIPT):
+        assert "resultRef" not in script
+        assert "set contents of" not in script
+    assert 'return "UPDATED"' in ns.UPDATE_NOTE_SCRIPT
+    assert 'return "MISSING"' in ns.UPDATE_NOTE_SCRIPT
+    assert "return destinationName" in ns.DELETE_NOTE_SCRIPT
+    # Loop-variable note references became invalid after folder creation /
+    # move attempts (-1728); resolve fresh note and destination refs by id.
+    assert "set destFolder to first folder of targetAcct whose id is destinationId" in ns.DELETE_NOTE_SCRIPT
+    assert "set noteRef to first note of f whose id is targetId" in ns.DELETE_NOTE_SCRIPT
+    assert "move noteRef to destFolder" in ns.DELETE_NOTE_SCRIPT
+    assert "move n to" not in ns.DELETE_NOTE_SCRIPT
+    assert "contents of candidate" not in ns.DELETE_NOTE_SCRIPT
+
+
 def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
     monkeypatch,
 ) -> None:
@@ -173,7 +191,7 @@ def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
     # and only moves to recoverable destinations.
     delete_script = ns.DELETE_NOTE_SCRIPT.lower()
     assert "delete note" not in delete_script
-    assert "move n to" in delete_script
+    assert "move noteref to destfolder" in delete_script
     assert "recently deleted" in delete_script
     assert "second brain trash" in delete_script
 
