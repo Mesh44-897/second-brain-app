@@ -144,15 +144,19 @@ include it. The language model never talks to MCP directly.
   unable to access some locked notes even after unlocking.
 - **Attachments:** originals stay in Notes. v1 indexes text, checklists, and
   tables; inline base64 image data is stripped before mirroring. Notes with
-  attachments are flagged **has attachments**. Attachment notes support only
-  text-segment edits around fixed attachment placeholders (for example
-  `[Image: gate.png]` or `[PDF: ...]`) when
-  `NOTES_ATTACHMENT_EDITS_ENABLED=true`. The browser never receives raw
-  attachment markup or base64. Attachments cannot be added, removed,
-  reordered, or moved, and title/folder stay unchanged for attachment notes in
-  this version. Text-only replace/append modes remain blocked on attachment
-  notes. If attachment preservation cannot be verified, the note stays
-  read-only rather than risk loss. OCR and PDF extraction are deferred.
+  attachments are flagged **has attachments** and stay read-only in live Notes.
+  The live preservation test on Dec 26, 2026 created disposable synthetic notes
+  in `Second Brain Test` and found that Notes AppleScript either omitted
+  attachment markup from `body`, exposed `data:image/png;base64,(null)`, or
+  changed attachment identity/content after body replacement. Because
+  byte-for-byte preservation could not be verified, attachment editing remains
+  disabled (`NOTES_ATTACHMENT_EDITS_ENABLED=false`) and markup without a real
+  embedded payload is rejected server-side, keeping attachment notes read-only
+  rather than risking loss. The isolated segmented editor and snapshot
+  safeguards remain covered by tests for future Notes behavior that exposes a
+  verifiable payload. Attachments cannot be added, removed, reordered, or
+  moved; title/folder stay fixed; text-only replace/append modes remain blocked
+  on attachment notes. OCR and PDF extraction are deferred.
 - **Chat scope and citations:** the Local AI Chat selector defaults to
   `Projects` and also offers `Notes` and `Both`. Deterministic phrases such as
   "In my notes..." or "Check Apple Notes..." switch a Projects-default turn to
@@ -193,10 +197,12 @@ include it. The language model never talks to MCP directly.
   `SB_NOTES_SYNC_INTERVAL_MINUTES`, `SB_NOTES_MCP_TIMEOUT_SECONDS` (default
   timeout 900 seconds), and `SB_NOTES_ATTACHMENT_EDITS_ENABLED`. Set
   `NOTES_ENABLED=false` and restart to disable Notes indexing/chat. Keep
-  `NOTES_ATTACHMENT_EDITS_ENABLED=false` until isolated tests are green and a
-  live disposable attachment test in `Second Brain Test` passes after a
-  verified backup; when false, attachment notes stay read-only. Isolated tests
-  set Notes disabled by default and use `tests/fake_notes_mcp.py`.
+  `NOTES_ATTACHMENT_EDITS_ENABLED=false`: the Dec 26, 2026 live test found real
+  Notes AppleScript does not expose a verifiable embedded attachment payload,
+  so attachment notes stay read-only; isolated tests set the flag via
+  `SB_NOTES_ATTACHMENT_EDITS_ENABLED=1` only against the fake MCP server.
+  Isolated tests set Notes disabled by default and use
+  `tests/fake_notes_mcp.py`.
 - **Opt-in live read-only audit:** after taking and verifying a backup, run
   `.venv/bin/python tests/e2e/live_notes_audit.py --yes` for a read-only MCP
   status/tools audit, or add `--export` for aggregate export checks (counts,
@@ -224,17 +230,20 @@ include it. The language model never talks to MCP directly.
   trash from the selected-note section and approve it, then confirm it appears
   under `Recently Deleted` (or `Second Brain Trash`) and disappears from the
   mirror after **Refresh Notes**. Restore it from `Recently Deleted` manually
-  if desired. For attachment-safe edits, only after a verified backup and green
-  isolated tests create a disposable synthetic note in `Second Brain Test` with
-  one image or PDF and text before/after it, enable
-  `NOTES_ATTACHMENT_EDITS_ENABLED=true` temporarily, and edit only the text
-  segments. Confirm in Notes.app that the attachment is byte-for-byte intact in
-  the same position and that the snapshot exists under
-  `second-brain-data/note_snapshots/`. If identity, order, or metadata cannot
-  be confirmed, restore the synthetic note from the snapshot, leave the flag
-  false, and keep attachment notes read-only. Do not approve proposals
-  targeting real notes, do not run automated write tests against real Apple
-  Notes, and keep live writes limited to `Second Brain Test`.
+  if desired. The live attachment-safe edit test performed on Dec 26, 2026
+  (pre-test verified snapshot
+  `snapshot-20261226T134814395894Z`) failed preservation checks: Notes omitted
+  embedded attachment markup or changed attachment identity/content after body
+  replacement. Do not enable `NOTES_ATTACHMENT_EDITS_ENABLED` for real Notes;
+  keep attachment notes read-only. If retesting in the future, only after a
+  verified backup, use a disposable synthetic note in `Second Brain Test` with
+  one image or PDF and text before/after it, confirm the original attachment
+  can be extracted and hashed, and verify the same attachment ID, content
+  identifier, name, bytes, and order after any write. If any check cannot be
+  confirmed, move the synthetic note to Recently Deleted and keep the flag
+  false. Do not approve proposals targeting real notes, do not run automated
+  write tests against real Apple Notes, and keep live writes limited to
+  `Second Brain Test`.
 
 ### Logs
 
@@ -395,6 +404,6 @@ suite (`tests/test_backup_restore.py`) performs this round trip on every run.
 | Apple Notes refresh times out | Large accounts can take a while; the default MCP timeout is 900 seconds (`SB_NOTES_MCP_TIMEOUT_SECONDS`). Confirm `bash scripts/ops.sh notes status` works and that Notes.app is unlocked/available, then retry **Refresh Notes** |
 | Locked notes are counted but not searchable | Expected: locked notes are skipped and never read/stored. Unlock them in Notes.app and refresh; automation may still refuse some locked notes |
 | Note edit is blocked as having attachments | Expected: text-only replace/append modes refuse notes with images/PDFs. Use the attachment-safe segmented editor when `NOTES_ATTACHMENT_EDITS_ENABLED=true`; when false or when verification is unavailable, the note stays read-only. Structural attachment changes and OCR/PDF extraction are deferred |
-| Apple Notes attachment edit is unavailable or failed | Check `NOTES_ATTACHMENT_EDITS_ENABLED` and backend logs. A failed verification/rollback marks the proposal `failed` and keeps any snapshot under `second-brain-data/note_snapshots/`; inspect Notes.app and the snapshot before retrying. Keep the flag false if preservation cannot be confirmed |
+| Apple Notes attachment edit is unavailable or failed | Check `NOTES_ATTACHMENT_EDITS_ENABLED` and backend logs. Live Notes attachment editing remains disabled because AppleScript body replacement does not expose or preserve a verifiable attachment payload. A failed verification/rollback marks the proposal `failed` and keeps any snapshot under `second-brain-data/note_snapshots/`; inspect Notes.app and the snapshot before retrying |
 | Notes chat says mirror is stale | Leave the backend running for the 15-minute sync, click **Refresh Notes**, or ask a Notes-scoped question (it refreshes stale mirrors before searching). Check the Notes tab error if refresh fails |
 | `bash scripts/ops.sh notes status` prompts for permission | Allow the automation prompt for the Python process/terminal; tests use the fake MCP server and never touch real Notes |

@@ -311,6 +311,23 @@ def test_attachment_parser_preserves_markup_and_view_hides_raw_data() -> None:
             attachment_count=1,
         )
 
+    # Real Notes AppleScript can expose an empty/placeholder attachment URL.
+    # Those notes must remain read-only even when the tag count matches.
+    for unverifiable in (
+        '<img style="max-width: 100%;" src="data:image/png;base64,(null)"/>',
+        '<img src="data:image/png;base64,">',
+        '<img src="cid:ABC@icloud.apple.com">',
+        '<object data="cid:PDF@icloud.apple.com" type="application/pdf"></object>',
+        '<img alt="missing src">',
+    ):
+        with pytest.raises(AttachmentEditError, match="verifiable embedded payload"):
+            parse_attachment_body(
+                f"<h1>Gate Note</h1><div>Before</div>{unverifiable}<div>After</div>",
+                title="Gate Note",
+                attachments=[{"name": "gate.png", "id": "att-img"}],
+                attachment_count=1,
+            )
+
 
 def test_folder_notes_query_is_direct_account_aggregate_and_ordered(tmp_path: Path) -> None:
     accounts, folders = _tree_folders()

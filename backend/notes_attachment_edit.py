@@ -28,6 +28,14 @@ _BLOCK_TAG_RE = re.compile(
     r"<(?:div|p|h[1-6]|li|ul|ol|table|tr|td|th|blockquote|pre|section|article)\b",
     re.IGNORECASE,
 )
+_ATTR_RE = re.compile(
+    r"\b(?:src|data)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+    re.IGNORECASE,
+)
+_DATA_URL_RE = re.compile(
+    r"^data:[^;,\s]+(?:;[^,\s]+)*;base64,[A-Za-z0-9+/=]+$",
+    re.IGNORECASE,
+)
 
 
 class AttachmentEditError(ValueError):
@@ -54,6 +62,46 @@ def _attachment_kind(raw_tag: str, metadata: dict[str, Any] | None = None) -> st
 def _attachment_label(kind: str, name: str) -> str:
     noun = {"image": "Image", "pdf": "PDF"}.get(kind, "Attachment")
     return f"[{noun}: {name}]" if name else f"[{noun}]"
+
+
+def _attachment_markup_embeds_payload(raw_tag: str) -> bool:
+    """Return True only when attachment markup carries real embedded bytes.
+
+    macOS Notes AppleScript often serializes attachments without their payload
+    (for example an omitted ``<img>`` or ``data:image/png;base64,(null)``).
+    Replacing a body with such markup can change or destroy the attachment, so
+    those notes must stay read-only.
+    """
+    tag = raw_tag.lstrip().lower()
+    if tag.startswith("<object"):
+        preferred = re.search(
+            r"\bdata\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+            raw_tag,
+            re.IGNORECASE,
+        )
+        attrs = [preferred] if preferred else list(_ATTR_RE.finditer(raw_tag))
+    else:
+        preferred = re.search(
+            r"\bsrc\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+            raw_tag,
+            re.IGNORECASE,
+        )
+        attrs = [preferred] if preferred else list(_ATTR_RE.finditer(raw_tag))
+    for match in attrs:
+        if match is None:
+            continue
+        value = next(
+            (group for group in match.groups() if group is not None),
+            "",
+        )
+        value = html.unescape(value).strip()
+        if not value or "(null)" in value.lower():
+            continue
+        if value.lower().startswith("cid:"):
+            continue
+        if _DATA_URL_RE.match(re.sub(r"\s+", "", value)):
+            return True
+    return False
 
 
 def _find_title_span(raw_html: str, title: str, first_attachment: int | None) -> tuple[int, int] | None:
@@ -107,6 +155,12 @@ def parse_attachment_body(
         raise AttachmentEditError(
             "Attachment metadata does not match the note body. Attachment "
             "editing remains blocked."
+        )
+    if any(not _attachment_markup_embeds_payload(match.group(0)) for match in attachment_matches):
+        raise AttachmentEditError(
+            "Attachment markup does not include a verifiable embedded payload "
+            "(Notes exposed an empty or placeholder attachment). Attachment "
+            "editing remains blocked so the original cannot be lost."
         )
 
     first_attachment_start = attachment_matches[0].start() if attachment_matches else None
