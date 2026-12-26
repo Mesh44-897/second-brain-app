@@ -37,9 +37,11 @@ you explicitly approve a public web search query.
   `Projects` (default), `Notes`, or `Both`, with deterministic phrases such as
   "In my notes..." and citations like
   `[Source: Apple Notes / iCloud / Notes / Title]`. Locked notes are skipped and
-  counted, notes with attachments are flagged, and create/edit/delete writes
-  require approval (delete moves to `Recently Deleted` or `Second Brain Trash`,
-  never permanent deletion).
+  counted, notes with attachments are flagged, and create/edit/append/delete
+  writes require approval. The **Apple Notes** tab loads the selected note's
+  current body so you can edit it, append new text, or move it to trash, with
+  attachment notes kept read-only for edits. Delete moves to `Recently Deleted`
+  or `Second Brain Trash`, never permanent deletion.
 - **Hybrid local RAG chat** - combines SQLite FTS5 keyword search with Qdrant
   semantic vectors (Ollama embeddings), fuses results with Reciprocal Rank
   Fusion, and answers with citations to the exact source files.
@@ -117,7 +119,7 @@ Key backend modules:
 | `backend/notes_server.py` | Local AppleScript MCP server for Apple Notes |
 | `backend/notes_index.py` | Notes mirror, FTS5/Qdrant indexes, hybrid retrieval |
 | `backend/notes_service.py` | Notes sync scheduling/status/staleness |
-| `backend/notes_approvals.py` | Approval-gated Apple Notes create/edit/delete |
+| `backend/notes_approvals.py` | Approval-gated Apple Notes create/edit/append/delete |
 | `backend/notes_text.py` | Apple Notes HTML to searchable text conversion |
 | `backend/config.py` | Single-source model/Ollama/Notes configuration |
 
@@ -245,9 +247,9 @@ never touch your real projects or database.
 source .venv/bin/activate
 uv pip install -r requirements-dev.txt
 
-python -m pytest tests --ignore=tests/e2e -q   # 127 unit/API tests
+python -m pytest tests --ignore=tests/e2e -q   # 130 unit/API tests
 playwright install chromium
-python -m pytest tests/e2e -q                  # 23 browser E2E tests
+python -m pytest tests/e2e -q                  # 24 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark
 ```
 
@@ -293,10 +295,12 @@ python tests/e2e/live_notes_audit.py --yes
   rolling backups), locked notes are skipped and never read, and inline base64
   images are stripped before mirroring. The Notes password is never requested
   or stored.
-- **Approval-gated Apple Notes writes:** create/edit/delete proposals are
-  pending until approved, payload SHA-256 bound, single-use, and reject stale
-  edits, locked notes, notes with attachments, and delete targets already in a
-  trash folder. Delete only moves to `Recently Deleted` or `Second Brain Trash`.
+- **Approval-gated Apple Notes writes:** create/edit/append/delete proposals
+  are pending until approved, payload SHA-256 bound, single-use, and reject
+  stale edits, locked notes, notes with attachments, and delete targets already
+  in a trash folder. Edit replaces the full body and append preserves the
+  current body before adding text; approvals preview the final body. Delete
+  only moves to `Recently Deleted` or `Second Brain Trash`.
 - **Prompt-injection awareness:** retrieved note content and public search
   results are treated as untrusted reference data in system prompts.
 

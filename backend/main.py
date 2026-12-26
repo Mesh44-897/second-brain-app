@@ -91,6 +91,7 @@ from backend.notes_approvals import (
 from backend.notes_chat import normalize_scope, resolve_chat_scope
 from backend.notes_mcp import NotesMCPError, close_notes_client
 from backend.notes_service import (
+    get_note_detail,
     get_notes_status,
     recent_notes,
     retrieve_notes,
@@ -281,6 +282,7 @@ class NoteCreateProposalRequest(BaseModel):
 class NoteUpdateProposalRequest(BaseModel):
     content: str
     title: str | None = None
+    mode: str = "replace"
 
 
 def _format_retrieved_context(chunks: list[dict]) -> str:
@@ -968,6 +970,20 @@ def api_notes_recent(
     return {"notes": recent_notes(limit=limit, db_path=get_db_path())}
 
 
+@app.get("/api/notes/detail")
+def api_notes_detail(
+    note_id: str,
+    _user: str = Depends(require_auth),
+):
+    note = get_note_detail(note_id, db_path=get_db_path())
+    if note is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Apple Note not found in the local mirror. Refresh Notes first.",
+        )
+    return {"note": note}
+
+
 @app.get("/api/notes/proposals")
 def api_list_note_proposals(_user: str = Depends(require_auth)):
     return {"proposals": list_pending_note_proposals(db_path=get_db_path())}
@@ -1015,6 +1031,7 @@ def api_create_note_update_proposal(
             note_id,
             request.content,
             title=request.title,
+            mode=request.mode,
             db_path=get_db_path(),
         )
     except NotesMCPError as exc:

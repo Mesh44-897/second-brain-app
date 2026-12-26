@@ -17,7 +17,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 
 from backend.db import DEFAULT_DB_PATH, get_connection, init_db
 from backend.keyword_index import _build_safe_fts_query, chunk_text
-from backend.notes_text import excerpt, html_to_text
+from backend.notes_text import excerpt, html_to_text, note_body_text
 from backend.vector_index import (
     DEFAULT_QDRANT_PATH,
     EmbedFn,
@@ -388,6 +388,42 @@ def get_notes_sync_state(db_path: Path = DEFAULT_DB_PATH) -> dict:
             "attachment_notes_count": int(mirror_row["attachment_notes"] or 0),
             "attachment_count": int(mirror_row["attachments"] or 0),
         },
+    }
+
+
+def get_mirrored_note(
+    note_id: str,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict | None:
+    """Return one editable mirrored note without exposing locked/deleted notes."""
+    clean_id = (note_id or "").strip()
+    if not clean_id:
+        return None
+    init_notes_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT id, account, folder, title, content, modified_at,
+                   has_attachments, attachment_count, locked
+            FROM notes
+            WHERE id = ? AND locked = 0
+            """,
+            (clean_id,),
+        ).fetchone()
+    if not row or str(row["folder"] or "").casefold() in EXCLUDED_FOLDERS:
+        return None
+    title = str(row["title"] or "")
+    content = str(row["content"] or "")
+    return {
+        "id": row["id"],
+        "account": row["account"],
+        "folder": row["folder"],
+        "title": title,
+        "content": content,
+        "body": note_body_text(title, content),
+        "modified_at": row["modified_at"],
+        "has_attachments": bool(row["has_attachments"]),
+        "attachment_count": int(row["attachment_count"] or 0),
     }
 
 

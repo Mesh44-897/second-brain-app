@@ -136,7 +136,8 @@ include it. The language model never talks to MCP directly.
   unable to access some locked notes even after unlocking.
 - **Attachments:** originals stay in Notes. v1 indexes text, checklists, and
   tables; inline base64 image data is stripped before mirroring. Notes with
-  attachments are flagged **has attachments** and full-body edits are blocked
+  attachments are flagged **has attachments**, their current body is shown
+  read-only in the **Apple Notes** tab, and full-body edits/appends are blocked
   with an explanation so images/PDFs are not stripped. OCR and PDF extraction
   are deferred.
 - **Chat scope and citations:** the Local AI Chat selector defaults to
@@ -146,14 +147,21 @@ include it. The language model never talks to MCP directly.
   Apple Notes without reading them only when the Notes mirror has indexed
   notes. Note content is treated as untrusted reference data, and citations
   look like `[Source: Apple Notes / <account> / <folder> / <note title>]`.
-- **Approval-gated writes:** **Apple Notes** tab forms prepare create, edit,
-  and move-to-trash proposals; nothing reaches `Notes.app` until you approve
-  the preview on **Pending Approvals**. Proposals store a SHA-256 payload hash,
-  are single-use, re-check the live note baseline for edits/moves, refuse stale
-  edits, locked notes, and notes with attachments, and count toward the pending
-  badge. Delete never permanently deletes: it moves to Apple's
-  `Recently Deleted` folder, or creates/uses `Second Brain Trash` in the same
-  account as fallback. Notes already in either trash folder are refused.
+- **Approval-gated writes:** on the **Apple Notes** tab, select an indexed note
+  to load and display its current body (without duplicating the title heading),
+  then prepare an **Edit current body (replace)**, **Append to current body**,
+  or **Move Selected Note to Trash** proposal, or prepare a new note under
+  **Add a New Apple Note**. Nothing reaches `Notes.app` until you approve the
+  preview on **Pending Approvals**. Edit proposals replace the full body;
+  append proposals keep the current body, add the supplied text after it, and
+  preview both the added text and final full body. Proposals store a SHA-256
+  payload hash, are single-use, re-check the live note baseline for
+  edits/appends/moves, refuse stale edits, locked notes, and notes with
+  attachments, and count toward the pending badge. Delete never permanently
+  deletes: it moves to Apple's `Recently Deleted` folder, or creates/uses
+  `Second Brain Trash` in the same account as fallback. Notes already in either
+  trash folder are refused. After an approved change, use **Refresh Notes** to
+  reload the mirror and editor.
 - **Configuration:** `config.env` sets `NOTES_ENABLED=true` and
   `NOTES_SYNC_INTERVAL_MINUTES=15`, with optional `NOTES_MCP_COMMAND`
   (default uses the running Python interpreter, `python -m backend.notes_server`).
@@ -183,10 +191,12 @@ include it. The language model never talks to MCP directly.
   `Second Brain Test` in a selected account in Notes.app, then use the
   **Apple Notes** tab to propose a new synthetic note there (for example title
   `Second Brain test note`) and approve it on **Pending Approvals**. Confirm the
-  note exists in Notes.app, propose an edit with clearly synthetic text, and
-  approve it. To verify the trash path, propose moving the test note to trash
-  and approve it, then confirm it appears under `Recently Deleted` (or
-  `Second Brain Trash`) and disappear from the mirror after **Refresh Notes**.
+  note exists in Notes.app, refresh, select the note in **Apple Notes** to
+  confirm its current body loads, then propose a replace edit and an append
+  with clearly synthetic text and approve both. To verify the trash path,
+  propose moving the test note to trash from the selected-note section and
+  approve it, then confirm it appears under `Recently Deleted` (or
+  `Second Brain Trash`) and disappears from the mirror after **Refresh Notes**.
   Restore it from `Recently Deleted` manually if desired. Do not approve
   proposals targeting real notes, do not run automated write tests against real
   Apple Notes, and make sure a recent snapshot exists under `backup/` first.
