@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from backend.notes_text import excerpt, html_to_text
+from backend.notes_text import excerpt, html_to_text, note_body_text
 
 
 def test_html_to_text_preserves_headings_lists_checklists_and_tables() -> None:
@@ -56,3 +56,19 @@ def test_excerpt_collapses_whitespace_and_truncates() -> None:
     result = excerpt(long, max_chars=40)
     assert len(result) <= 40
     assert result.endswith("...")
+
+
+def test_note_body_text_strips_only_matching_leading_title() -> None:
+    assert (
+        note_body_text("Garden Plans", "# Garden Plans\nUse wool.\n[x] Order")
+        == "Use wool.\n[x] Order"
+    )
+    assert note_body_text("Garden Plans", "Garden Plans\nUse wool.") == "Use wool."
+    assert (
+        note_body_text("Garden Plans", "## Materials\nUse wool.")
+        == "## Materials\nUse wool."
+    )
+    assert (
+        note_body_text("Other Title", "# Garden Plans\nUse wool.")
+        == "# Garden Plans\nUse wool."
+    )

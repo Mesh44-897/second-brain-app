@@ -69,9 +69,13 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
     expect(panel.get_by_text("Notes with Attachments", exact=True)).to_be_visible()
     expect(panel.get_by_text("Accounts: iCloud, Google")).to_be_visible()
     expect(panel.get_by_text("Recent Apple Notes (read-only)")).to_be_visible()
-    expect(panel.get_by_text("Garden Plans", exact=True)).to_be_visible(timeout=20_000)
+    expect(panel.get_by_text("Garden Plans", exact=True).first).to_be_visible(
+        timeout=20_000
+    )
     expect(panel.get_by_text("Photo Note - has attachments")).to_be_visible()
-    expect(panel.get_by_text(re.compile("Use sheep wool insulation"))).to_be_visible()
+    expect(
+        panel.get_by_text(re.compile("Use sheep wool insulation")).first
+    ).to_be_visible()
     # Locked Notes content and Recently Deleted notes are never surfaced.
     expect(panel).not_to_contain_text("Old Draft")
     expect(panel).not_to_contain_text("Locked Diary")
@@ -79,8 +83,8 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
 
     # Create proposal is prepared through the approval gate, not written yet.
     _open_expander(page, "Propose New Apple Note")
-    page.get_by_role("textbox", name="Note title", exact=True).fill("Notes UI Proposal")
-    page.get_by_role("textbox", name="Note content", exact=True).fill("First line\nSecond line")
+    page.get_by_role("textbox", name="New note title", exact=True).fill("Notes UI Proposal")
+    page.get_by_role("textbox", name="New note content", exact=True).fill("First line\nSecond line")
     page.get_by_role("button", name="Propose New Note").click()
     expect(
         page.get_by_text(
@@ -122,7 +126,7 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
     ).to_be_visible(timeout=20_000)
     # Delete proposal shows recoverable destinations and reject leaves note intact.
     open_tab(page, "Apple Notes")
-    _open_expander(page, "Propose Moving an Apple Note to Trash")
+    _open_expander(page, "Move Selected Note to Trash")
     page.get_by_role("button", name="Propose Note Delete").click()
     expect(
         page.get_by_text(
@@ -162,6 +166,146 @@ def test_notes_tab_status_recent_refresh_and_proposals(page, stack) -> None:
             ).fetchall()
         ]
     assert statuses == ["executed", "rejected"]
+
+
+def test_notes_tab_loads_current_body_edit_append_and_reloads_after_refresh(
+    page, stack
+) -> None:
+    setup_account(page, stack.frontend_url)
+    _refresh_notes(page)
+
+    panel = _notes_panel(page)
+    expect(
+        panel.get_by_text("Amend an Apple Note (requires approval)")
+    ).to_be_visible(timeout=20_000)
+    note_select = panel.get_by_role(
+        "combobox", name="Select an Apple Note to view or amend"
+    )
+    expect(note_select).to_have_value(re.compile("Garden Plans"), timeout=20_000)
+    current_editor = panel.get_by_role(
+        "textbox", name="Edit current body", exact=True
+    )
+    expect(current_editor).to_have_value(
+        re.compile(
+            r"Use sheep wool insulation on the south wall\.\n\[x\] Order sheathing"
+        ),
+        timeout=20_000,
+    )
+
+    # Replace-mode edit starts from loaded current content and goes to approval.
+    current_editor.fill(
+        "Use hemp insulation on the south wall.\n[x] Order sheathing"
+    )
+    panel.get_by_role("button", name="Propose Note Edit").click()
+    expect(
+        page.get_by_text(
+            "Prepared Apple Notes edit proposal. Review it in Pending Approvals."
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("tab", name="Pending Approvals (1)")).to_be_visible(
+        timeout=20_000
+    )
+
+    open_tab(page, "Pending Approvals")
+    approvals = page.get_by_role("tabpanel", name=re.compile("^Pending Approvals"))
+    expect(approvals.get_by_text("Edit Apple Note")).to_be_visible(timeout=20_000)
+    expect(
+        approvals.get_by_text(
+            "Replace mode: replaces the full note body", exact=False
+        )
+    ).to_be_visible()
+    expect(
+        approvals.get_by_text(
+            re.compile("Use hemp insulation on the south wall"), exact=False
+        ).first
+    ).to_be_visible()
+    approvals.get_by_role("button", name="Approve Apple Notes Change").click()
+    _wait_until(
+        lambda: any(
+            note["id"] == "x-coredata://fake/ICNote/garden-plans"
+            and "hemp insulation" in note["body_html"]
+            for note in _read_notes_state(stack)["notes"]
+        ),
+        message="approved Apple Note edit updated fake Notes state",
+    )
+    expect(page.get_by_role("tab", name="Pending Approvals (0)")).to_be_visible(
+        timeout=20_000
+    )
+
+    # Refresh reloads the edited body into the editor.
+    _refresh_notes(page)
+    panel = _notes_panel(page)
+    expect(
+        panel.get_by_role("textbox", name="Edit current body", exact=True)
+    ).to_have_value(
+        re.compile("Use hemp insulation on the south wall"), timeout=20_000
+    )
+
+    # Append mode shows the kept body, adds text, and creates an approval.
+    amend_radio = panel.locator('[data-testid="stRadio"]').filter(
+        has_text="Amendment type"
+    )
+    amend_radio.locator("label").filter(
+        has_text=re.compile(r"^Append to current body$")
+    ).click()
+    expect(panel.get_by_text("Current note body (kept as-is):")).to_be_visible(
+        timeout=20_000
+    )
+    expect(
+        panel.get_by_text(re.compile("Use hemp insulation on the south wall")).first
+    ).to_be_visible(timeout=20_000)
+    panel.get_by_role("textbox", name="Text to append", exact=True).fill(
+        "Add a door seal."
+    )
+    panel.get_by_role("button", name="Propose Append to Note").click()
+    expect(
+        page.get_by_text(
+            "Prepared Apple Notes append proposal. Review it in Pending Approvals."
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("tab", name="Pending Approvals (1)")).to_be_visible(
+        timeout=20_000
+    )
+
+    open_tab(page, "Pending Approvals")
+    approvals = page.get_by_role("tabpanel", name=re.compile("^Pending Approvals"))
+    expect(approvals.get_by_text("Append to Apple Note")).to_be_visible(
+        timeout=20_000
+    )
+    expect(approvals.get_by_text("Text to append:", exact=True)).to_be_visible()
+    expect(approvals.get_by_text("Add a door seal.").first).to_be_visible()
+    expect(
+        approvals.get_by_text("Final note body:", exact=True)
+    ).to_be_visible()
+    approvals.get_by_role("button", name="Approve Apple Notes Change").click()
+    _wait_until(
+        lambda: any(
+            note["id"] == "x-coredata://fake/ICNote/garden-plans"
+            and "hemp insulation" in note["body_html"]
+            and "Add a door seal." in note["body_html"]
+            for note in _read_notes_state(stack)["notes"]
+        ),
+        message="approved Apple Note append updated fake Notes state",
+    )
+    expect(page.get_by_role("tab", name="Pending Approvals (0)")).to_be_visible(
+        timeout=20_000
+    )
+    garden = next(
+        note
+        for note in _read_notes_state(stack)["notes"]
+        if note["id"] == "x-coredata://fake/ICNote/garden-plans"
+    )
+    assert garden["title"] == "Garden Plans"
+    assert garden["body_html"].count("<h1>Garden Plans</h1>") == 1
+    with sqlite3.connect(stack.data_dir / "second_brain.db") as conn:
+        statuses = [
+            row[0]
+            for row in conn.execute(
+                "SELECT status FROM approval_requests "
+                "WHERE action_type = 'note_update' ORDER BY created_at"
+            ).fetchall()
+        ]
+    assert statuses == ["executed", "executed"]
 
 
 def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack) -> None:

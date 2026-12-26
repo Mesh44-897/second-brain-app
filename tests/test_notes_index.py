@@ -5,6 +5,7 @@ from pathlib import Path
 from backend.db import get_connection
 from backend.notes_index import (
     EXCLUDED_FOLDERS,
+    get_mirrored_note,
     get_notes_sync_state,
     hybrid_retrieve_notes,
     init_notes_db,
@@ -376,6 +377,24 @@ def test_sync_state_staleness_and_helpers(tmp_path: Path) -> None:
     mark_notes_stale(db_path)
     assert get_notes_sync_state(db_path)["last_sync_at"] == "1970-01-01T00:00:00+00:00"
     assert notes_are_stale(db_path, max_age_seconds=60) is True
+
+
+def test_get_mirrored_note_exposes_body_and_hides_locked_or_deleted_notes(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "app.db"
+    sync_notes_keyword_index(_base_notes(), db_path=db_path)
+
+    note = get_mirrored_note("note-garden", db_path=db_path)
+    assert note is not None
+    assert note["title"] == "Garden Plans"
+    assert note["body"] == "Use sheep wool insulation on the south wall.\n[x] Order sheathing"
+    assert note["content"].startswith("# Garden Plans")
+    assert note["has_attachments"] is False
+    assert get_mirrored_note("note-locked", db_path=db_path) is None
+    assert get_mirrored_note("note-deleted", db_path=db_path) is None
+    assert get_mirrored_note("note-trash", db_path=db_path) is None
+    assert get_mirrored_note("missing-note", db_path=db_path) is None
 
 
 def test_note_fingerprint_changes_with_content_and_attachments() -> None:

@@ -136,6 +136,10 @@ def test_notes_routes_require_auth_and_refresh_status_recent(
         assert client.get("/api/notes/status").status_code == 401
         assert client.post("/api/notes/refresh").status_code == 401
         assert client.get("/api/notes/recent").status_code == 401
+        assert (
+            client.get("/api/notes/detail", params={"note_id": "note-garden"}).status_code
+            == 401
+        )
         assert client.post("/api/notes/create-proposal", json={}).status_code == 401
 
         before = client.get("/api/notes/status", headers=auth_headers)
@@ -170,6 +174,25 @@ def test_notes_routes_require_auth_and_refresh_status_recent(
         assert titles == ["Photo Note", "Garden Plans"]
         assert recent["notes"][0]["has_attachments"] is True
         assert "sheep wool" in recent["notes"][1]["excerpt"]
+
+        detail = client.get(
+            "/api/notes/detail",
+            params={"note_id": "note-garden"},
+            headers=auth_headers,
+        )
+        assert detail.status_code == 200
+        detail_note = detail.json()["note"]
+        assert detail_note["title"] == "Garden Plans"
+        assert detail_note["body"] == "Use sheep wool insulation."
+        assert detail_note["content"].startswith("# Garden Plans")
+        assert detail_note["has_attachments"] is False
+        for hidden_id in ("note-locked", "note-deleted", "missing-note"):
+            hidden = client.get(
+                "/api/notes/detail",
+                params={"note_id": hidden_id},
+                headers=auth_headers,
+            )
+            assert hidden.status_code == 404
     finally:
         client.close()
         reset_notes_client()
@@ -364,14 +387,27 @@ def test_note_proposal_routes_create_update_delete_flow(
         assert blocked_locked.status_code == 400
         assert "Locked" in blocked_locked.json()["detail"]
 
+        invalid_update_mode = client.post(
+            f"/api/notes/{new_note_id}/update-proposal",
+            json={"content": "x", "mode": "prepend"},
+            headers=auth_headers,
+        )
+        assert invalid_update_mode.status_code == 400
+        assert "Update mode" in invalid_update_mode.json()["detail"]
+
         update = client.post(
             f"/api/notes/{new_note_id}/update-proposal",
-            json={"title": "Proposal Note v2", "content": "Rewritten body"},
+            json={
+                "title": "Proposal Note v2",
+                "content": "Rewritten body",
+                "mode": "replace",
+            },
             headers=auth_headers,
         )
         assert update.status_code == 200
         update_prop = update.json()["proposal"]
         assert update_prop["action_type"] == "note_update"
+        assert update_prop["mode"] == "replace"
         update_decided = client.post(
             f"/api/notes/proposals/{update_prop['id']}/decide",
             json={"approve": True},
@@ -383,6 +419,36 @@ def test_note_proposal_routes_create_update_delete_flow(
         )
         assert updated_note["title"] == "Proposal Note v2"
         assert "Rewritten body" in updated_note["plaintext"]
+
+        append = client.post(
+            f"/api/notes/{new_note_id}/update-proposal",
+            json={
+                "title": "Proposal Note v2",
+                "content": "Appended line",
+                "mode": "append",
+            },
+            headers=auth_headers,
+        )
+        assert append.status_code == 200
+        append_prop = append.json()["proposal"]
+        assert append_prop["mode"] == "append"
+        assert append_prop["added_content"] == "Appended line"
+        assert append_prop["final_content"] == "Rewritten body\n\nAppended line"
+        append_decided = client.post(
+            f"/api/notes/proposals/{append_prop['id']}/decide",
+            json={"approve": True},
+            headers=auth_headers,
+        )
+        assert append_decided.status_code == 200
+        appended_note = next(
+            n for n in read_state(state_path)["notes"] if n["id"] == new_note_id
+        )
+        assert appended_note["title"] == "Proposal Note v2"
+        assert appended_note["body_html"] == (
+            "<h1>Proposal Note v2</h1>"
+            "<div>Rewritten body</div>"
+            "<div>Appended line</div>"
+        )
 
         delete = client.post(
             f"/api/notes/{new_note_id}/delete-proposal",

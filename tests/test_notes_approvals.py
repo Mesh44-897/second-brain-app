@@ -237,6 +237,68 @@ def test_update_proposal_blocks_attachments_locked_notes_and_stale_edits(
         client.close()
 
 
+def test_update_proposal_append_mode_keeps_body_and_writes_title_once(
+    tmp_path: Path,
+) -> None:
+    state_path = tmp_path / "state.json"
+    _seed(state_path)
+    db_path = tmp_path / "app.db"
+    client = NotesMCPClient(command=_command(state_path), timeout=5)
+    try:
+        with pytest.raises(ValueError, match="Update mode"):
+            create_note_update_proposal(
+                "note-garden",
+                "Extra",
+                mode="prepend",
+                db_path=db_path,
+                client=client,
+            )
+        with pytest.raises(ValueError, match="attachments"):
+            create_note_update_proposal(
+                "note-photo",
+                "Extra",
+                mode="append",
+                db_path=db_path,
+                client=client,
+            )
+
+        proposal = create_note_update_proposal(
+            "note-garden",
+            "Add a door seal.",
+            mode="append",
+            db_path=db_path,
+            client=client,
+        )
+        assert proposal["action_type"] == "note_update"
+        assert proposal["mode"] == "append"
+        assert proposal["added_content"] == "Add a door seal."
+        assert proposal["content"] == (
+            "Use sheep wool insulation.\n\nAdd a door seal."
+        )
+        assert proposal["title"] == "Garden Plans"
+        assert "Garden Plans" in proposal["target_display"]
+
+        outcome = decide_note_proposal(
+            proposal["id"],
+            approve=True,
+            db_path=db_path,
+            client=client,
+        )
+        assert outcome["status"] == "executed"
+        garden = next(
+            n for n in read_state(state_path)["notes"] if n["id"] == "note-garden"
+        )
+        assert garden["title"] == "Garden Plans"
+        assert garden["body_html"] == (
+            "<h1>Garden Plans</h1>"
+            "<div>Use sheep wool insulation.</div>"
+            "<div>Add a door seal.</div>"
+        )
+        assert garden["body_html"].count("<h1>") == 1
+    finally:
+        client.close()
+
+
 def test_delete_proposal_preview_recently_deleted_and_trash_fallback(
     tmp_path: Path,
 ) -> None:

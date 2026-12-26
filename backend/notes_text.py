@@ -161,6 +161,20 @@ def html_to_text(html_body: str) -> str:
     return text
 
 
+def note_body_text(title: str, content: str) -> str:
+    """Return the editable body text without a duplicated leading note title."""
+    text = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    clean_title = (title or "").strip()
+    if lines and clean_title:
+        first_line = lines[0].strip()
+        if first_line in (f"# {clean_title}", clean_title):
+            lines = lines[1:]
+            while lines and not lines[0].strip():
+                lines.pop(0)
+    return "\n".join(lines).strip("\n")
+
+
 def _normalize_text(raw: str) -> str:
     text = raw.replace("\r\n", "\n").replace("\r", "\n")
     lines: list[str] = []

@@ -1250,23 +1250,48 @@ with tab_approvals:
     if not pending_note_proposals:
         st.caption("No pending Apple Notes write proposals.")
     for item in pending_note_proposals:
+        action = item.get("action")
         action_label = {
             "create": "Create Apple Note",
             "update": "Edit Apple Note",
             "delete": "Move Apple Note to Trash",
-        }.get(item.get("action"), "Apple Notes Write")
+        }.get(action, "Apple Notes Write")
+        if action == "update" and item.get("mode") == "append":
+            action_label = "Append to Apple Note"
         with st.container(border=True):
             st.markdown(f"**Action:** {action_label}")
             st.markdown(f"**Target:** `{item['target_display']}`")
-            if item.get("action") in ("create", "update"):
-                st.caption(f"Title: {item.get('title') or item.get('original_title') or ''}")
+            if action == "create":
+                st.caption(f"Title: {item.get('title') or ''}")
                 st.code(item.get("content", ""), language="text")
-            if item.get("action") == "update":
+            if action == "update":
                 st.caption(
-                    "Approval verifies the live note still matches the prepared "
-                    "baseline and has no attachments before replacing its body."
+                    f"Title: {item.get('title') or item.get('original_title') or ''}"
                 )
-            if item.get("action") == "delete":
+                if item.get("mode") == "append":
+                    st.caption(
+                        "Append mode: keeps the current note body and adds the "
+                        "following text after it."
+                    )
+                    st.markdown("**Text to append:**")
+                    st.code(item.get("added_content", ""), language="text")
+                    st.markdown("**Final note body:**")
+                    st.code(item.get("final_content", ""), language="text")
+                    st.caption(
+                        "Approval verifies the live note still matches the prepared "
+                        "baseline and has no attachments before appending."
+                    )
+                else:
+                    st.caption(
+                        "Replace mode: replaces the full note body with the final "
+                        "content below."
+                    )
+                    st.code(item.get("final_content", ""), language="text")
+                    st.caption(
+                        "Approval verifies the live note still matches the prepared "
+                        "baseline and has no attachments before replacing its body."
+                    )
+            if action == "delete":
                 st.warning(
                     "Delete approval moves the note to Apple's Recently Deleted "
                     "or Second Brain Trash. It never permanently deletes the note."
@@ -1425,14 +1450,18 @@ with tab_notes:
                         st.write(note["excerpt"])
 
         st.divider()
-        st.markdown("### Prepare a Note Write (requires approval)")
+        st.markdown("### Amend an Apple Note (requires approval)")
         st.caption(
-            "Nothing is written to Apple Notes until you approve it in the "
-            "Pending Approvals tab. Edits with attachments are blocked."
+            "Select a note to load its current content. Edits, appends, and "
+            "trash moves are prepared as proposals and only run after approval "
+            "in Pending Approvals. Notes with attachments can be moved to trash, "
+            "but body edits are blocked."
         )
-        note_options = {
-            f"{note.get('title') or '(untitled)'} [{note.get('account', '')} / "
-            f"{note.get('folder', '')}]": note["id"]
+        note_labels = {
+            note["id"]: (
+                f"{note.get('title') or '(untitled)'} [{note.get('account', '')} / "
+                f"{note.get('folder', '')}]"
+            )
             for note in recent_items
         }
         folder_options = {
@@ -1440,6 +1469,156 @@ with tab_notes:
             for folder in folders
         }
 
+        if not note_labels:
+            st.caption("Indexed Apple Notes will appear here after a sync.")
+        else:
+            picked_note_id = st.selectbox(
+                "Select an Apple Note to view or amend",
+                list(note_labels.keys()),
+                format_func=lambda note_id: note_labels[note_id],
+                key="note_amend_select",
+            )
+            detail_resp = api_get(
+                "/api/notes/detail", params={"note_id": picked_note_id}
+            )
+            if detail_resp.status_code != 200:
+                st.error(
+                    response_error_detail(
+                        detail_resp, "Could not load the selected Apple Note."
+                    )
+                )
+            else:
+                detail = detail_resp.json()["note"]
+                st.markdown(f"**{detail.get('title') or '(untitled)'}**")
+                st.caption(
+                    f"{detail.get('account', '')} / {detail.get('folder', '')} | "
+                    f"modified {detail.get('modified_at') or 'unknown'}"
+                )
+                detail_revision = (
+                    f"{picked_note_id}:{detail.get('modified_at') or ''}"
+                )
+                current_body = detail.get("body") or ""
+                if detail.get("has_attachments"):
+                    attachment_count = int(detail.get("attachment_count") or 0)
+                    st.warning(
+                        f"This note has {attachment_count} attachment(s). Body edits "
+                        "and appends are blocked so attachments are not stripped. "
+                        "You can still propose moving it to trash."
+                    )
+                    st.text_area(
+                        "Current note body (read-only)",
+                        value=current_body,
+                        height=180,
+                        disabled=True,
+                        key=f"note_readonly_{detail_revision}",
+                    )
+                else:
+                    mode_label = st.radio(
+                        "Amendment type",
+                        ["Edit current body (replace)", "Append to current body"],
+                        horizontal=True,
+                        key=f"note_amend_mode_{picked_note_id}",
+                    )
+                    amend_title = st.text_input(
+                        "Amended note title",
+                        value=detail.get("title") or "",
+                        key=f"note_amend_title_{detail_revision}",
+                    )
+                    if mode_label == "Append to current body":
+                        st.caption("Current note body (kept as-is):")
+                        st.code(current_body or "(empty note body)", language=None)
+                        amend_content = st.text_area(
+                            "Text to append",
+                            height=160,
+                            placeholder="Add more content to this note...",
+                            key=f"note_append_{detail_revision}",
+                        )
+                        st.caption(
+                            "Append mode: approval keeps the current body, adds "
+                            "this text after it, re-checks the live note, blocks "
+                            "notes with attachments, and refuses newer edits."
+                        )
+                        update_label = "Propose Append to Note"
+                        update_mode = "append"
+                    else:
+                        st.caption(
+                            "The current note body is loaded below. Editing it "
+                            "will replace the full body after approval."
+                        )
+                        amend_content = st.text_area(
+                            "Edit current body",
+                            value=current_body,
+                            height=260,
+                            key=f"note_replace_{detail_revision}",
+                        )
+                        st.caption(
+                            "Replace mode: approval replaces the full note body, "
+                            "re-checks the live note, blocks notes with attachments, "
+                            "and refuses newer edits."
+                        )
+                        update_label = "Propose Note Edit"
+                        update_mode = "replace"
+
+                    if st.button(
+                        update_label,
+                        key=f"note_update_submit_{picked_note_id}_{update_mode}",
+                    ):
+                        prop_resp = api_post(
+                            f"/api/notes/{quote(picked_note_id, safe='')}/update-proposal",
+                            {
+                                "title": amend_title,
+                                "content": amend_content,
+                                "mode": update_mode,
+                            },
+                        )
+                        if prop_resp.status_code == 200:
+                            st.session_state.notes_notice = (
+                                "Prepared Apple Notes append proposal. Review it in "
+                                "Pending Approvals."
+                                if update_mode == "append"
+                                else "Prepared Apple Notes edit proposal. Review it "
+                                "in Pending Approvals."
+                            )
+                            st.rerun()
+                        else:
+                            st.error(
+                                response_error_detail(
+                                    prop_resp,
+                                    "Could not prepare note append proposal."
+                                    if update_mode == "append"
+                                    else "Could not prepare note edit proposal.",
+                                )
+                            )
+
+                with st.expander("Move Selected Note to Trash", expanded=False):
+                    st.caption(
+                        "Approval moves this note to Recently Deleted or Second "
+                        "Brain Trash. It never permanently deletes the note."
+                    )
+                    if st.button(
+                        "Propose Note Delete",
+                        key=f"note_delete_submit_{detail_revision}",
+                    ):
+                        prop_resp = api_post(
+                            f"/api/notes/{quote(picked_note_id, safe='')}/delete-proposal",
+                            {},
+                        )
+                        if prop_resp.status_code == 200:
+                            st.session_state.notes_notice = (
+                                "Prepared Apple Notes delete proposal. Review "
+                                "destination in Pending Approvals."
+                            )
+                            st.rerun()
+                        else:
+                            st.error(
+                                response_error_detail(
+                                    prop_resp,
+                                    "Could not prepare note delete proposal.",
+                                )
+                            )
+
+        st.divider()
+        st.markdown("### Add a New Apple Note (requires approval)")
         with st.expander("Propose New Apple Note", expanded=False):
             if not folder_options:
                 st.caption("Refresh Apple Notes to load account folders first.")
@@ -1450,9 +1629,9 @@ with tab_notes:
                         list(folder_options.keys()),
                         key="note_create_folder",
                     )
-                    create_title = st.text_input("Note title", key="note_create_title")
+                    create_title = st.text_input("New note title", key="note_create_title")
                     create_content = st.text_area(
-                        "Note content",
+                        "New note content",
                         height=160,
                         key="note_create_content",
                     )
@@ -1479,79 +1658,6 @@ with tab_notes:
                         st.error(
                             response_error_detail(
                                 prop_resp, "Could not prepare note create proposal."
-                            )
-                        )
-
-        with st.expander("Propose Edit to an Apple Note", expanded=False):
-            if not note_options:
-                st.caption("Indexed Apple Notes will appear here after a sync.")
-            else:
-                with st.form("note_update_proposal_form"):
-                    update_note_label = st.selectbox(
-                        "Note to edit",
-                        list(note_options.keys()),
-                        key="note_update_note",
-                    )
-                    update_content = st.text_area(
-                        "Replacement note content (full body)",
-                        height=160,
-                        key="note_update_content",
-                    )
-                    st.caption(
-                        "Approval re-checks the live note, blocks notes with "
-                        "attachments, and refuses to overwrite newer edits."
-                    )
-                    update_submitted = st.form_submit_button("Propose Note Edit")
-                if update_submitted:
-                    picked_note_id = note_options[update_note_label]
-                    prop_resp = api_post(
-                        f"/api/notes/{quote(picked_note_id, safe='')}/update-proposal",
-                        {"content": update_content},
-                    )
-                    if prop_resp.status_code == 200:
-                        st.session_state.notes_notice = (
-                            "Prepared Apple Notes edit proposal. Review it in "
-                            "Pending Approvals."
-                        )
-                        st.rerun()
-                    else:
-                        st.error(
-                            response_error_detail(
-                                prop_resp, "Could not prepare note edit proposal."
-                            )
-                        )
-
-        with st.expander("Propose Moving an Apple Note to Trash", expanded=False):
-            if not note_options:
-                st.caption("Indexed Apple Notes will appear here after a sync.")
-            else:
-                with st.form("note_delete_proposal_form"):
-                    delete_note_label = st.selectbox(
-                        "Note to move to trash",
-                        list(note_options.keys()),
-                        key="note_delete_note",
-                    )
-                    st.caption(
-                        "Approval moves the note to Recently Deleted or Second "
-                        "Brain Trash. It never permanently deletes the note."
-                    )
-                    delete_submitted = st.form_submit_button("Propose Note Delete")
-                if delete_submitted:
-                    picked_note_id = note_options[delete_note_label]
-                    prop_resp = api_post(
-                        f"/api/notes/{quote(picked_note_id, safe='')}/delete-proposal",
-                        {},
-                    )
-                    if prop_resp.status_code == 200:
-                        st.session_state.notes_notice = (
-                            "Prepared Apple Notes delete proposal. Review destination "
-                            "in Pending Approvals."
-                        )
-                        st.rerun()
-                    else:
-                        st.error(
-                            response_error_detail(
-                                prop_resp, "Could not prepare note delete proposal."
                             )
                         )
 

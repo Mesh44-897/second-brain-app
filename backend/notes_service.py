@@ -14,6 +14,7 @@ from backend.config import (
 )
 from backend.db import DEFAULT_DB_PATH, get_connection
 from backend.notes_index import (
+    get_mirrored_note,
     get_notes_sync_state,
     hybrid_retrieve_notes,
     init_notes_db,
@@ -250,6 +251,14 @@ def recent_notes(
     db_path: Path = DEFAULT_DB_PATH,
 ) -> list[dict]:
     return list_recent_notes(limit=limit, db_path=db_path)
+
+
+def get_note_detail(
+    note_id: str,
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict | None:
+    return get_mirrored_note(note_id, db_path=db_path)
 
 
 def retrieve_notes(

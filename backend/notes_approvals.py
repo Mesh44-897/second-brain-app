@@ -31,8 +31,10 @@ from backend.notes_mcp import (
     notes_update,
 )
 from backend.notes_service import mark_notes_stale
+from backend.notes_text import html_to_text, note_body_text
 
 NOTE_ACTION_TYPES = ("note_create", "note_update", "note_delete")
+_UPDATE_MODES = ("replace", "append")
 _DECISION_LOCK = threading.RLock()
 
 
@@ -60,6 +62,30 @@ def _attachment_block_message(note: dict) -> str:
         "blocked so attachments are not stripped from Notes. Edit it directly "
         "in Notes.app instead."
     )
+
+
+def _normalize_update_mode(mode: str | None) -> str:
+    clean_mode = (mode or "replace").strip().lower()
+    if clean_mode not in _UPDATE_MODES:
+        raise ValueError("Update mode must be 'replace' or 'append'.")
+    return clean_mode
+
+
+def _live_editable_body(live: dict, title: str) -> str:
+    extracted = html_to_text(str(live.get("body_html") or ""))
+    if extracted.strip():
+        return note_body_text(title, extracted)
+    return note_body_text(title, str(live.get("plaintext") or ""))
+
+
+def _append_note_content(existing_body: str, addition: str) -> str:
+    existing = (existing_body or "").replace("\r\n", "\n").replace("\r", "\n")
+    addition = (addition or "").replace("\r\n", "\n").replace("\r", "\n")
+    addition = addition.strip("\n")
+    existing = existing.strip("\n")
+    if not existing.strip():
+        return addition
+    return f"{existing}\n\n{addition}"
 
 
 def _insert_note_proposal(
@@ -118,6 +144,9 @@ def _present(
         item["original_title"] = str(spec.get("original_title") or "")
         item["content"] = str(spec.get("content") or "")
         item["final_content"] = item["content"]
+        item["mode"] = str(spec.get("mode") or "replace")
+        if item["mode"] == "append":
+            item["added_content"] = str(spec.get("added_content") or "")
         item["base_sha256"] = str(spec.get("base_sha256") or "")
         item["base_modified"] = str(spec.get("base_modified") or "")
     elif action == "delete":
@@ -182,6 +211,7 @@ def create_note_update_proposal(
     content: str,
     *,
     title: str | None = None,
+    mode: str = "replace",
     db_path: Path = DEFAULT_DB_PATH,
     client: NotesMCPClient | None = None,
 ) -> dict:
@@ -189,6 +219,7 @@ def create_note_update_proposal(
     clean_id = (note_id or "").strip()
     if not clean_id:
         raise ValueError("note_id is required.")
+    clean_mode = _normalize_update_mode(mode)
     if not (content or "").strip():
         raise ValueError("New note content cannot be empty.")
 
@@ -204,16 +235,25 @@ def create_note_update_proposal(
         raise ValueError("Note title cannot be empty.")
     base_sha256 = note_fingerprint(live)
 
+    final_content = content
+    extra_spec: dict[str, str] = {}
+    if clean_mode == "append":
+        existing_body = _live_editable_body(live, live_title)
+        final_content = _append_note_content(existing_body, content)
+        extra_spec["added_content"] = content
+
     approval_id = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
     spec = {
         "action": "update",
+        "mode": clean_mode,
         "note_id": clean_id,
         "account": str(live.get("account") or ""),
         "folder": str(live.get("folder") or ""),
         "original_title": live_title,
         "title": new_title,
-        "content": content,
+        "content": final_content,
+        **extra_spec,
         "base_sha256": base_sha256,
         "base_modified": str(live.get("modified") or ""),
     }
