@@ -555,7 +555,7 @@ on cleanText(theValue)
     end try
 end cleanText
 
-on updateInFolders(folderList, targetId, htmlBody, resultRef)
+on updateInFolders(folderList, targetId, htmlBody)
     tell application "Notes"
         repeat with f in folderList
             repeat with n in notes of f
@@ -569,31 +569,32 @@ on updateInFolders(folderList, targetId, htmlBody, resultRef)
                     set atts to attachments of n
                     if (count of atts) > 0 then error "Note has attachments; full-body edits are blocked to avoid stripping images or PDFs."
                     set body of n to htmlBody
-                    set contents of resultRef to "UPDATED"
-                    return true
+                    return "UPDATED"
                 end if
             end repeat
             set subFolders to folders of f
             if (count of subFolders) > 0 then
-                if my updateInFolders(subFolders, targetId, htmlBody, resultRef) then return true
+                set subResult to my updateInFolders(subFolders, targetId, htmlBody)
+                if subResult is "UPDATED" then return subResult
             end if
         end repeat
     end tell
-    return false
+    return "MISSING"
 end updateInFolders
 
 on run argv
     set targetId to item 1 of argv
     set htmlBody to item 2 of argv
-    set resultRef to {"MISSING"}
+    set resultText to "MISSING"
     with timeout of 600 seconds
         tell application "Notes"
             repeat with acct in accounts
-                if my updateInFolders(folders of acct, targetId, htmlBody, resultRef) then exit repeat
+                set resultText to my updateInFolders(folders of acct, targetId, htmlBody)
+                if resultText is "UPDATED" then exit repeat
             end repeat
         end tell
     end timeout
-    return item 1 of resultRef
+    return resultText
 end run
 """
 
@@ -611,77 +612,80 @@ on cleanText(theValue)
     end try
 end cleanText
 
-on deleteInFolders(folderList, targetId, acctName, resultRef)
+on deleteInFolders(folderList, targetId, acctName)
     tell application "Notes"
         repeat with f in folderList
             set folderName to my cleanText(name of f)
-            repeat with n in notes of f
-                try
-                    set nId to my cleanText(id of n)
-                on error
-                    set nId to ""
-                end try
-                if nId is targetId then
-                    if folderName is "Recently Deleted" or folderName is "Second Brain Trash" then
-                        error "Note is already in " & folderName & "; refusing to delete permanently."
+            set hasTarget to false
+            try
+                set folderNoteIds to id of every note of f
+                repeat with candidateId in folderNoteIds
+                    if my cleanText(candidateId) is targetId then
+                        set hasTarget to true
+                        exit repeat
                     end if
-                    set targetAcct to account acctName
-                    set movedTo to ""
-                    -- Prefer Apple's Recently Deleted folder (recoverable).
-                    set recentlyDeleted to missing value
+                end repeat
+            end try
+            if hasTarget then
+                if folderName is "Recently Deleted" or folderName is "Second Brain Trash" then
+                    error "Note is already in " & folderName & "; refusing to delete permanently."
+                end if
+                set targetAcct to account acctName
+                set destinationId to ""
+                set destinationName to ""
+                -- Prefer Apple's Recently Deleted folder (recoverable).
+                repeat with candidate in folders of targetAcct
+                    if my cleanText(name of candidate) is "Recently Deleted" then
+                        set destinationId to my cleanText(id of candidate)
+                        set destinationName to "Recently Deleted"
+                        exit repeat
+                    end if
+                end repeat
+                if destinationId is "" then
                     repeat with candidate in folders of targetAcct
-                        if my cleanText(name of candidate) is "Recently Deleted" then
-                            set recentlyDeleted to contents of candidate
+                        if my cleanText(name of candidate) is "Second Brain Trash" then
+                            set destinationId to my cleanText(id of candidate)
+                            set destinationName to "Second Brain Trash"
                             exit repeat
                         end if
                     end repeat
-                    if recentlyDeleted is not missing value then
-                        try
-                            move n to recentlyDeleted
-                            set movedTo to "Recently Deleted"
-                        on error
-                            set movedTo to ""
-                        end try
-                    end if
-                    if movedTo is "" then
-                        set trashFolder to missing value
-                        repeat with candidate in folders of targetAcct
-                            if my cleanText(name of candidate) is "Second Brain Trash" then
-                                set trashFolder to contents of candidate
-                                exit repeat
-                            end if
-                        end repeat
-                        if trashFolder is missing value then
-                            set trashFolder to (make new folder at targetAcct with properties {name:"Second Brain Trash"})
-                        end if
-                        move n to trashFolder
-                        set movedTo to "Second Brain Trash"
-                    end if
-                    set contents of resultRef to movedTo
-                    return true
                 end if
-            end repeat
+                if destinationId is "" then
+                    set createdTrash to make new folder at targetAcct with properties {name:"Second Brain Trash"}
+                    set destinationId to my cleanText(id of createdTrash)
+                    set destinationName to "Second Brain Trash"
+                end if
+                -- Resolve fresh object references after any folder creation.
+                -- Holding a loop-variable note reference fails with -1728
+                -- ("Can't get item 1 of every note of folder id ...").
+                set destFolder to first folder of targetAcct whose id is destinationId
+                set noteRef to first note of f whose id is targetId
+                move noteRef to destFolder
+                return destinationName
+            end if
             set subFolders to folders of f
             if (count of subFolders) > 0 then
-                if my deleteInFolders(subFolders, targetId, acctName, resultRef) then return true
+                set subResult to my deleteInFolders(subFolders, targetId, acctName)
+                if subResult is not "" then return subResult
             end if
         end repeat
     end tell
-    return false
+    return ""
 end deleteInFolders
 
 on run argv
     set targetId to item 1 of argv
-    set resultRef to {""}
+    set resultText to ""
     with timeout of 600 seconds
         tell application "Notes"
             repeat with acct in accounts
                 set acctName to my cleanText(name of acct)
-                if my deleteInFolders(folders of acct, targetId, acctName, resultRef) then exit repeat
+                set resultText to my deleteInFolders(folders of acct, targetId, acctName)
+                if resultText is not "" then exit repeat
             end repeat
         end tell
     end timeout
-    return item 1 of resultRef
+    return resultText
 end run
 """
 
