@@ -12,6 +12,9 @@ API_BASE = os.getenv("SB_API_BASE", f"http://{LOOPBACK_IP}:8000").rstrip("/")
 # Full Apple Notes exports can take several minutes (MCP timeout is 900s by
 # default plus embedding time), so Refresh Notes must not use the 60s default.
 API_NOTES_REFRESH_TIMEOUT_SECONDS = 1200.0
+# Local chat waits up to 300s for Ollama on the backend; leave headroom so a
+# structured backend error is shown instead of a client-side timeout.
+API_CHAT_TIMEOUT_SECONDS = 330.0
 
 st.set_page_config(page_title="Second Brain", layout="wide")
 
@@ -1192,27 +1195,41 @@ with tab_chat:
                     "Attached images: "
                     + ", ".join(item["filename"] for item in selected_attachments)
                 )
-        res = api_post(
-            "/chat",
-            {
-                "message": prompt,
-                "conversation_id": st.session_state.active_conversation_id,
-                "project_rel_path": active_rel,
-                "excluded_project_ids": excluded_ids,
-                "attachment_paths": attachment_paths,
-                "scope": chat_scope_value,
-            },
-        )
-        if res.status_code == 200:
-            data = res.json()
-            st.session_state.active_conversation_id = data["conversation_id"]
-            st.session_state.last_sources = data.get("sources", [])
-            st.session_state.last_note_sources = data.get("note_sources", [])
-            st.session_state.last_notes_warning = data.get("notes_warning")
-            st.session_state.chat_attach_nonce += 1
-            st.rerun()
+        try:
+            res = api_post(
+                "/chat",
+                {
+                    "message": prompt,
+                    "conversation_id": st.session_state.active_conversation_id,
+                    "project_rel_path": active_rel,
+                    "excluded_project_ids": excluded_ids,
+                    "attachment_paths": attachment_paths,
+                    "scope": chat_scope_value,
+                },
+                timeout=API_CHAT_TIMEOUT_SECONDS,
+            )
+        except httpx2.ReadTimeout:
+            st.error(
+                "Local AI chat timed out waiting for the response. "
+                "Apple Notes may still be refreshing in the background; "
+                "try again in a moment."
+            )
+        except httpx2.RequestError:
+            st.error(
+                "Could not reach the local Second Brain backend. "
+                "Check that the services are running, then try again."
+            )
         else:
-            st.error(response_error_detail(res, "Chat failed."))
+            if res.status_code == 200:
+                data = res.json()
+                st.session_state.active_conversation_id = data["conversation_id"]
+                st.session_state.last_sources = data.get("sources", [])
+                st.session_state.last_note_sources = data.get("note_sources", [])
+                st.session_state.last_notes_warning = data.get("notes_warning")
+                st.session_state.chat_attach_nonce += 1
+                st.rerun()
+            else:
+                st.error(response_error_detail(res, "Chat failed."))
 with tab_approvals:
     st.subheader("Public Research Requests (Exact Query Approval)")
     with st.form("manual_research_form"):
@@ -1477,7 +1494,10 @@ with tab_notes:
             f"Locked notes are skipped and never stored."
         )
         if notes_status.get("last_sync_at") and notes_status.get("stale"):
-            st.caption("Mirror is stale; it refreshes before Notes-scoped chat or on Refresh Notes.")
+            st.caption(
+                "Mirror is stale; it refreshes in the background during "
+                "Notes-scoped chat or on Refresh Notes."
+            )
 
         if st.button("Refresh Notes", key="refresh_notes", type="primary"):
             with st.spinner("Syncing Apple Notes into local mirror..."):

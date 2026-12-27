@@ -30,6 +30,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from backend.notes_text import html_to_text
+
 SERVER_NAME = "second-brain-apple-notes"
 SERVER_VERSION = "1.0.0"
 PROTOCOL_VERSION = "2024-11-05"
@@ -64,6 +66,21 @@ TOOLS = [
             "type": "object",
             "properties": {"note_id": {"type": "string"}},
             "required": ["note_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_notes_text",
+        "description": "Extract stripped searchable text for multiple live notes (read-only, no base64 returned).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "note_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                }
+            },
+            "required": ["note_ids"],
             "additionalProperties": False,
         },
     },
@@ -146,30 +163,48 @@ on noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyValu
     return "N" & FS & noteId & FS & acctName & FS & acctId & FS & folderName & FS & folderId & FS & noteTitle & FS & createdText & FS & modifiedText & FS & isProtectedText & FS & isSharedText & FS & bodyValue & FS & plainValue & FS & noteError & RS
 end noteRecord
 
-on attachmentRecords(noteId, atts)
+on attachmentRecords(noteRef, noteId)
     set outText to ""
+    set attCount to 0
+    set attNames to {}
+    set attIds to {}
+    set attCids to {}
+    set attUrls to {}
     tell application "Notes"
-        repeat with a in atts
-            set attName to "unknown"
-            try
-                set maybeName to my cleanText(name of a)
-                if maybeName is not "" then set attName to maybeName
-            end try
-            set attId to ""
-            try
-                set attId to my cleanText(id of a)
-            end try
-            set attCid to ""
-            try
-                set attCid to my cleanText(content identifier of a)
-            end try
-            set attUrl to ""
-            try
-                set attUrl to my cleanText(URL of a)
-            end try
-            set outText to outText & "T" & FS & noteId & FS & attName & FS & attId & FS & attCid & FS & attUrl & RS
-        end repeat
+        try
+            set atts to attachments of noteRef
+            set attCount to count of atts
+        on error
+            return ""
+        end try
+        if attCount is 0 then return ""
+        try
+            set attNames to name of every attachment of noteRef
+        end try
+        try
+            set attIds to id of every attachment of noteRef
+        end try
+        try
+            set attCids to content identifier of every attachment of noteRef
+        end try
+        try
+            set attUrls to URL of every attachment of noteRef
+        end try
     end tell
+    repeat with i from 1 to attCount
+        set attName to "unknown"
+        if (count of attNames) >= i then
+            set maybeName to my cleanText(item i of attNames)
+            if maybeName is not "" then set attName to maybeName
+        end if
+        set attId to ""
+        if (count of attIds) >= i then set attId to my cleanText(item i of attIds)
+        set attCid to ""
+        if (count of attCids) >= i then set attCid to my cleanText(item i of attCids)
+        set attUrl to ""
+        if (count of attUrls) >= i then set attUrl to my cleanText(item i of attUrls)
+        set outText to outText & "T" & FS & noteId & FS & attName & FS & attId & FS & attCid & FS & attUrl & RS
+    end repeat
     return outText
 end attachmentRecords
 """
@@ -464,86 +499,68 @@ end run
 """
 
 GET_NOTE_SCRIPT = _applescript_header() + """
-property pLockedIds : "|"
-
-on searchFolders(folderList, acctName, acctId, targetId, fileRef)
-    tell application "Notes"
-        repeat with f in folderList
-            set folderName to my cleanText(name of f)
-            set folderId to my cleanText(id of f)
-            try
-                repeat with lockedNote in (notes of f whose password protected is true)
-                    set lockedId to my cleanText(id of lockedNote)
-                    if pLockedIds does not contain ("|" & lockedId & "|") then
-                        set pLockedIds to pLockedIds & lockedId & "|"
-                    end if
-                end repeat
-            end try
-            repeat with n in notes of f
-                try
-                    set nId to my cleanText(id of n)
-                on error
-                    set nId to ""
-                end try
-                if nId is targetId then
-                    set props to properties of n
-                    set noteError to ""
-                    set bodyValue to ""
-                    set plainValue to ""
-                    set isProtected to false
-                    set isProtectedText to "false"
-                    if pLockedIds contains ("|" & targetId & "|") then
-                        set isProtected to true
-                        set isProtectedText to "true"
-                    end if
-                    set isSharedText to "false"
-                    try
-                        if ((shared of n) as boolean) then set isSharedText to "true"
-                    end try
-                    if not isProtected then
-                        try
-                            set bodyValue to my cleanText(body of props)
-                            set plainValue to my cleanText(plaintext of props)
-                        on error errMsg number errNum
-                            set noteError to noteError & " read error " & errNum & ": " & errMsg
-                        end try
-                    end if
-                    write (my noteRecord(props, acctName, acctId, folderName, folderId, noteError, bodyValue, plainValue, isProtectedText, isSharedText)) to fileRef as «class utf8»
-                    try
-                        set atts to attachments of n
-                        if (count of atts) > 0 then
-                            write (my attachmentRecords(targetId, atts)) to fileRef as «class utf8»
-                        end if
-                    end try
-                    return true
-                end if
-            end repeat
-            set subFolders to folders of f
-            if (count of subFolders) > 0 then
-                if my searchFolders(subFolders, acctName, acctId, targetId, fileRef) then return true
-            end if
-        end repeat
-    end tell
-    return false
-end searchFolders
-
 on run argv
     set targetId to item 1 of argv
     set outPath to item 2 of argv
     set fileRef to open for access (POSIX file outPath) with write permission
     set eof fileRef to 0
-    set pLockedIds to "|"
     set wasFound to false
     with timeout of 1200 seconds
         tell application "Notes"
-            repeat with acct in accounts
-                set acctName to my cleanText(name of acct)
-                set acctId to my cleanText(id of acct)
-                if my searchFolders(folders of acct, acctName, acctId, targetId, fileRef) then
-                    set wasFound to true
-                    exit repeat
+            -- Resolve by native Notes identifier directly. Traversing every
+            -- folder first took ~18s per note and made per-note text sync
+            -- impractical.
+            try
+                set targetNote to note id targetId
+                set wasFound to true
+            on error
+                set wasFound to false
+            end try
+            if wasFound then
+                set noteError to ""
+                set bodyValue to ""
+                set plainValue to ""
+                -- Fail closed: if protection cannot be checked, do not read
+                -- the body.
+                set isProtected to true
+                try
+                    if not ((password protected of targetNote) as boolean) then set isProtected to false
+                on error
+                    set isProtected to true
+                end try
+                set isProtectedText to "false"
+                if isProtected then set isProtectedText to "true"
+                set isSharedText to "false"
+                try
+                    if ((shared of targetNote) as boolean) then set isSharedText to "true"
+                end try
+                set acctName to ""
+                set acctId to ""
+                set folderName to ""
+                set folderId to ""
+                try
+                    set noteFolder to container of targetNote
+                    set folderName to my cleanText(name of noteFolder)
+                    set folderId to my cleanText(id of noteFolder)
+                    try
+                        set noteAccount to container of noteFolder
+                        set acctName to my cleanText(name of noteAccount)
+                        set acctId to my cleanText(id of noteAccount)
+                    end try
+                end try
+                if not isProtected then
+                    try
+                        set bodyValue to my cleanText(body of targetNote)
+                        set plainValue to my cleanText(plaintext of targetNote)
+                    on error errMsg number errNum
+                        set noteError to noteError & " read error " & errNum & ": " & errMsg
+                    end try
                 end if
-            end repeat
+                write (my noteRecord(targetNote, acctName, acctId, folderName, folderId, noteError, bodyValue, plainValue, isProtectedText, isSharedText)) to fileRef as «class utf8»
+                try
+                    write (my attachmentRecords(targetNote, targetId)) to fileRef as «class utf8»
+                end try
+            end if
         end tell
     end timeout
     close access fileRef
@@ -552,6 +569,57 @@ on run argv
 end run
 """
 
+GET_NOTES_TEXT_SCRIPT = _applescript_header() + """
+on run argv
+    set outDir to item 1 of argv
+    with timeout of 1200 seconds
+        tell application "Notes"
+            repeat with argIndex from 2 to (count of argv)
+                set targetId to item argIndex of argv
+                set fileIndex to argIndex - 1
+                set outPath to outDir & "/" & (fileIndex as text) & ".txt"
+                set fileRef to open for access (POSIX file outPath) with write permission
+                set eof fileRef to 0
+                set found to false
+                try
+                    set targetNote to note id targetId
+                    set found to true
+                on error
+                    set found to false
+                end try
+                if not found then
+                    write ("M" & FS & targetId) to fileRef as «class utf8»
+                else
+                    set isProtected to true
+                    try
+                        if not ((password protected of targetNote) as boolean) then set isProtected to false
+                    on error
+                        set isProtected to true
+                    end try
+                    if isProtected then
+                        write ("P" & FS & targetId) to fileRef as «class utf8»
+                    else
+                        try
+                            set bodyValue to body of targetNote
+                            if bodyValue is missing value then set bodyValue to ""
+                            set plainValue to ""
+                            if (bodyValue as text) is "" then
+                                set plainValue to plaintext of targetNote
+                                if plainValue is missing value then set plainValue to ""
+                            end if
+                            write ("N" & FS & targetId & FS & (bodyValue as text) & FS & (plainValue as text)) to fileRef as «class utf8»
+                        on error errMsg number errNum
+                            write ("E" & FS & targetId & FS & ("read error " & errNum & ": " & errMsg)) to fileRef as «class utf8»
+                        end try
+                    end if
+                end if
+                close access fileRef
+            end repeat
+        end tell
+    end timeout
+    return "OK"
+end run
+"""
 
 CREATE_NOTE_SCRIPT = """
 on cleanText(theValue)
@@ -1076,6 +1144,88 @@ def tool_get_note_raw(arguments: dict[str, Any]) -> dict[str, Any]:
     return {"note": parsed["notes"][0]}
 
 
+def tool_get_notes_text(arguments: dict[str, Any]) -> dict[str, Any]:
+    raw_ids = arguments.get("note_ids")
+    if not isinstance(raw_ids, list):
+        raise ValueError("note_ids must be a list.")
+    note_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in raw_ids:
+        clean_id = str(raw_id or "").strip()
+        if not clean_id or clean_id in seen:
+            continue
+        seen.add(clean_id)
+        note_ids.append(clean_id)
+    if not note_ids:
+        return {"notes": [], "errors": []}
+    if len(note_ids) > 500:
+        raise ValueError("At most 500 note_ids may be read per request.")
+
+    notes: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    chunk_size = 25
+    for offset in range(0, len(note_ids), chunk_size):
+        chunk = note_ids[offset : offset + chunk_size]
+        with tempfile.TemporaryDirectory(prefix="sb-notes-text-") as tmp_dir:
+            try:
+                status = _run_applescript(GET_NOTES_TEXT_SCRIPT, [tmp_dir, *chunk])
+            except Exception as exc:  # noqa: BLE001 - report per-note read failures
+                for note_id in chunk:
+                    errors.append({"note_id": note_id, "error": str(exc)})
+                continue
+            if status != "OK":
+                for note_id in chunk:
+                    errors.append(
+                        {"note_id": note_id, "error": "Apple Notes text extraction failed."}
+                    )
+                continue
+            for index, expected_id in enumerate(chunk, start=1):
+                path = Path(tmp_dir) / f"{index}.txt"
+                if not path.is_file():
+                    errors.append(
+                        {"note_id": expected_id, "error": "Apple Notes returned no text record."}
+                    )
+                    continue
+                raw = path.read_text(encoding="utf-8", errors="replace")
+                fields = raw.split(FIELD_SEP)
+                kind = fields[0] if fields else ""
+                note_id = fields[1] if len(fields) > 1 and fields[1] else expected_id
+                if kind == "N":
+                    body_html = fields[2] if len(fields) > 2 else ""
+                    plaintext = fields[3] if len(fields) > 3 else ""
+                    extracted = html_to_text(body_html).strip()
+                    text = extracted or plaintext.strip()
+                    notes.append(
+                        {
+                            "id": note_id,
+                            "found": True,
+                            "password_protected": False,
+                            "text": text,
+                            "error": "",
+                        }
+                    )
+                elif kind == "P":
+                    notes.append(
+                        {
+                            "id": note_id,
+                            "found": True,
+                            "password_protected": True,
+                            "text": "",
+                            "error": "",
+                        }
+                    )
+                elif kind == "M":
+                    errors.append({"note_id": note_id, "error": "Apple Note not found."})
+                elif kind == "E":
+                    detail = fields[2] if len(fields) > 2 else "Apple Note read error."
+                    errors.append({"note_id": note_id, "error": detail})
+                else:
+                    errors.append(
+                        {"note_id": note_id, "error": "Invalid Apple Notes text record."}
+                    )
+    return {"notes": notes, "errors": errors}
+
+
 def _content_to_html(title: str, content: str) -> str:
     escaped_title = html.escape(title.strip(), quote=False)
     normalized = content.replace("\r\n", "\n").replace("\r", "\n")
@@ -1174,6 +1324,8 @@ def _dispatch_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         return tool_get_note(arguments)
     if name == "get_note_raw":
         return tool_get_note_raw(arguments)
+    if name == "get_notes_text":
+        return tool_get_notes_text(arguments)
     if name == "create_note":
         return tool_create_note(arguments)
     if name == "update_note":

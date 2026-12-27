@@ -72,6 +72,66 @@ def test_chat_handles_ollama_connection_error(tmp_path: Path, monkeypatch):
         revoke_session_token(token)
 
 
+def test_chat_handles_ollama_read_timeout_with_clear_504(
+    tmp_path: Path, monkeypatch
+):
+    import backend.main as main
+
+    monkeypatch.setenv("SB_DB_PATH", str(tmp_path / "chat_timeout.db"))
+    monkeypatch.setenv("SB_CHAT_TIMEOUT_SECONDS", "120")
+    monkeypatch.setattr(main, "sync_all_indexes", lambda **_kwargs: {})
+    monkeypatch.setattr(main, "hybrid_retrieve", lambda *_args, **_kwargs: [])
+    token, headers = _auth_headers()
+    try:
+        with patch(
+            "backend.main.query_ollama",
+            side_effect=httpx2.ReadTimeout("timed out"),
+        ):
+            response = client.post("/chat", json={"message": "Hello"}, headers=headers)
+
+        assert response.status_code == 504
+        assert "timed out after 120 seconds" in response.json()["detail"]
+    finally:
+        revoke_session_token(token)
+
+
+def test_query_ollama_uses_configured_chat_timeout(monkeypatch):
+    import backend.main as main
+
+    monkeypatch.setenv("SB_CHAT_TIMEOUT_SECONDS", "123")
+    seen: dict[str, float] = {}
+
+    class FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {
+                "message": {"content": "ok"},
+                "prompt_eval_count": 1,
+                "eval_count": 2,
+            }
+
+    class FakeClient:
+        def __init__(self, timeout, trust_env) -> None:
+            seen["timeout"] = float(timeout)
+            assert trust_env is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info) -> bool:
+            return False
+
+        def post(self, _url, json):
+            return FakeResponse()
+
+    monkeypatch.setattr(main.httpx2, "Client", FakeClient)
+    result = main.query_ollama("Hello")
+    assert seen["timeout"] == 123.0
+    assert result["reply"] == "ok"
+
+
 def test_chat_with_excluded_projects_withholds_prior_history(
     tmp_path: Path, monkeypatch
 ) -> None:

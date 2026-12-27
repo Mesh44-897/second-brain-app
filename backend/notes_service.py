@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import threading
+import time
 from typing import Any
 
 from backend.config import (
@@ -15,7 +16,9 @@ from backend.config import (
 )
 from backend.db import DEFAULT_DB_PATH, get_connection
 from backend.notes_index import (
+    EXCLUDED_FOLDERS,
     build_folder_tree,
+    get_attachment_text_cache,
     get_mirrored_note,
     get_notes_sync_state,
     hybrid_retrieve_notes,
@@ -23,6 +26,7 @@ from backend.notes_index import (
     list_folder_notes,
     list_recent_notes,
     normalize_folders,
+    note_has_attachments,
     save_notes_sync_state,
     sync_notes_keyword_index,
     sync_notes_vector_index,
@@ -31,6 +35,7 @@ from backend.notes_mcp import (
     NotesMCPClient,
     NotesMCPError,
     notes_export,
+    notes_get_texts,
 )
 from backend.vector_index import (
     DEFAULT_QDRANT_PATH,
@@ -40,6 +45,9 @@ from backend.vector_index import (
 
 STALE_SENTINEL = "1970-01-01T00:00:00+00:00"
 _SYNC_LOCK = threading.Lock()
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_THREAD: threading.Thread | None = None
+ATTACHMENT_TEXT_FETCH_BATCH_SIZE = 25
 
 
 class NotesSyncBusyError(RuntimeError):
@@ -56,6 +64,158 @@ def _parse_iso(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def _hydrate_attachment_note_text(
+    notes: list[dict],
+    *,
+    db_path: Path,
+    client: NotesMCPClient | None,
+) -> tuple[list[dict], list[dict[str, str]]]:
+    """Fetch stripped text for changed attachment notes without bulk base64.
+
+    The fast export path skips attachment-note HTML bodies. For unlocked notes
+    in normal folders, fetch only notes whose modified timestamp is not yet
+    cached, in small batches, and keep only server-extracted text in the
+    mirror. No base64 payload crosses MCP or reaches the database.
+    """
+    cache = get_attachment_text_cache(db_path)
+    staged: list[dict] = []
+    missing: list[str] = []
+    for raw_note in notes:
+        if not isinstance(raw_note, dict):
+            continue
+        note = dict(raw_note)
+        note_id = str(note.get("id") or "").strip()
+        folder = str(note.get("folder") or "").strip()
+        attached = note_has_attachments(note)
+        locked = bool(note.get("password_protected"))
+        if (
+            not note_id
+            or locked
+            or not attached
+            or folder.casefold() in EXCLUDED_FOLDERS
+        ):
+            staged.append(note)
+            continue
+        modified = str(note.get("modified") or note.get("modified_at") or "")
+        cached = cache.get(note_id)
+        if (
+            cached
+            and modified
+            and cached["attachment_text_modified_at"] == modified
+        ):
+            note["body_html"] = ""
+            note["plaintext"] = cached["content"]
+            note["_attachment_text_modified_at"] = cached[
+                "attachment_text_modified_at"
+            ]
+            staged.append(note)
+            continue
+        staged.append(note)
+        missing.append(note_id)
+
+    fetched: dict[str, dict] = {}
+    errors: list[dict[str, str]] = []
+    failed_ids: set[str] = set()
+    if missing:
+        for start in range(0, len(missing), ATTACHMENT_TEXT_FETCH_BATCH_SIZE):
+            batch = missing[start : start + ATTACHMENT_TEXT_FETCH_BATCH_SIZE]
+            try:
+                response = notes_get_texts(batch, client=client)
+            except NotesMCPError as exc:
+                for note_id in batch:
+                    failed_ids.add(note_id)
+                    errors.append(
+                        {
+                            "note_id": note_id,
+                            "error": f"attachment text read error: {exc}",
+                        }
+                    )
+                continue
+            except Exception as exc:  # noqa: BLE001 - keep mirror sync resilient
+                for note_id in batch:
+                    failed_ids.add(note_id)
+                    errors.append(
+                        {
+                            "note_id": note_id,
+                            "error": f"attachment text read error: {exc}",
+                        }
+                    )
+                continue
+            items = response.get("notes") if isinstance(response, dict) else None
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict) and item.get("id"):
+                        fetched[str(item["id"])] = item
+            response_errors = (
+                response.get("errors") if isinstance(response, dict) else None
+            )
+            if isinstance(response_errors, list):
+                for item in response_errors:
+                    if not isinstance(item, dict):
+                        continue
+                    note_id = str(item.get("note_id") or "").strip()
+                    detail = str(item.get("error") or "attachment text read error")
+                    if note_id:
+                        failed_ids.add(note_id)
+                        errors.append({"note_id": note_id, "error": detail})
+            for note_id in batch:
+                if note_id not in fetched and note_id not in failed_ids:
+                    failed_ids.add(note_id)
+                    errors.append(
+                        {
+                            "note_id": note_id,
+                            "error": "Apple Notes returned no text record.",
+                        }
+                    )
+
+    hydrated: list[dict] = []
+    missing_set = set(missing)
+    for note in staged:
+        note_id = str(note.get("id") or "").strip()
+        if note_id not in missing_set:
+            hydrated.append(note)
+            continue
+        cached = cache.get(note_id)
+        modified = str(note.get("modified") or note.get("modified_at") or "")
+        item = fetched.get(note_id)
+        if item is None:
+            if cached:
+                note["body_html"] = ""
+                note["plaintext"] = cached["content"]
+                note["_attachment_text_modified_at"] = cached[
+                    "attachment_text_modified_at"
+                ]
+            hydrated.append(note)
+            continue
+        if item.get("password_protected"):
+            note["password_protected"] = True
+            note["body_html"] = ""
+            note["plaintext"] = ""
+            hydrated.append(note)
+            continue
+        if item.get("error"):
+            detail = str(item.get("error"))
+            if note_id not in failed_ids:
+                errors.append({"note_id": note_id, "error": detail})
+            if cached:
+                note["body_html"] = ""
+                note["plaintext"] = cached["content"]
+                note["_attachment_text_modified_at"] = cached[
+                    "attachment_text_modified_at"
+                ]
+            hydrated.append(note)
+            continue
+        text = str(item.get("text") or "")
+        if not text:
+            text = str(note.get("plaintext") or "").strip()
+        note["body_html"] = ""
+        note["plaintext"] = text
+        if modified:
+            note["_attachment_text_modified_at"] = modified
+        hydrated.append(note)
+    return hydrated, errors
 
 
 def sync_notes(
@@ -88,6 +248,12 @@ def sync_notes(
             save_notes_sync_state(db_path, last_sync_at=None, last_error=error)
             raise NotesMCPError(error)
 
+        notes, attachment_text_errors = _hydrate_attachment_note_text(
+            notes,
+            db_path=db_path,
+            client=client,
+        )
+
         accounts = payload.get("accounts") if isinstance(payload.get("accounts"), list) else []
         folders = payload.get("folders") if isinstance(payload.get("folders"), list) else []
         normalized_folders = normalize_folders(folders, accounts)
@@ -109,7 +275,7 @@ def sync_notes(
             vector_error = f"Apple Notes semantic index error: {exc}"
 
         export_errors = payload.get("errors") if isinstance(payload.get("errors"), list) else []
-        errors = list(export_errors)
+        errors = list(export_errors) + list(attachment_text_errors)
         if vector_error:
             errors.append({"note_id": "", "error": vector_error})
 
@@ -217,6 +383,75 @@ def ensure_notes_fresh(
         return result
     except NotesMCPError as exc:
         return {"status": "error", "error": str(exc)}
+
+
+def request_notes_refresh(
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+    qdrant_path: Path = DEFAULT_QDRANT_PATH,
+    embed_fn: EmbedFn = embed_texts_ollama,
+    client: NotesMCPClient | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Start one background sync if needed and return without waiting."""
+    global _REFRESH_THREAD
+    if not get_notes_enabled():
+        return {"status": "disabled"}
+    if not force and not notes_are_stale(db_path):
+        return {"status": "fresh"}
+    with _REFRESH_LOCK:
+        existing = _REFRESH_THREAD
+        if existing is not None and existing.is_alive():
+            return {"status": "refreshing"}
+        # If an explicit refresh or old scheduler sync holds the lock, do not
+        # stack another sync or make chat wait for it.
+        if _SYNC_LOCK.locked():
+            return {"status": "refreshing"}
+
+        def _runner() -> None:
+            global _REFRESH_THREAD
+            try:
+                sync_notes(
+                    db_path=db_path,
+                    qdrant_path=qdrant_path,
+                    embed_fn=embed_fn,
+                    client=client,
+                )
+            except Exception:  # noqa: BLE001 - background sync must stay isolated
+                pass
+            finally:
+                with _REFRESH_LOCK:
+                    if _REFRESH_THREAD is threading.current_thread():
+                        _REFRESH_THREAD = None
+
+        thread = threading.Thread(
+            target=_runner,
+            name="second-brain-notes-refresh",
+            daemon=True,
+        )
+        _REFRESH_THREAD = thread
+        thread.start()
+    return {"status": "refreshing"}
+
+
+def notes_refresh_in_progress() -> bool:
+    with _REFRESH_LOCK:
+        thread = _REFRESH_THREAD
+        return bool(thread is not None and thread.is_alive())
+
+
+def wait_for_notes_refresh(timeout: float = 10.0) -> bool:
+    """Wait for any in-flight background refresh to finish (tests/ops)."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        with _REFRESH_LOCK:
+            thread = _REFRESH_THREAD
+        if thread is None or not thread.is_alive():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        thread.join(min(0.1, remaining))
 
 
 def get_notes_status(
@@ -327,13 +562,18 @@ def retrieve_notes(
         return [], None
     warning: str | None = None
     if refresh_if_stale:
-        refresh_result = ensure_notes_fresh(
+        refresh_result = request_notes_refresh(
             db_path=db_path,
             qdrant_path=qdrant_path,
             embed_fn=embed_fn,
             client=client,
         )
-        if refresh_result.get("status") == "error":
+        if refresh_result.get("status") == "refreshing":
+            warning = (
+                "Apple Notes mirror is stale. Refreshing in the background; "
+                "this answer uses the existing local mirror."
+            )
+        elif refresh_result.get("status") == "error":
             warning = str(refresh_result.get("error") or "Apple Notes refresh failed.")
         elif refresh_result.get("warning"):
             warning = str(refresh_result["warning"])
@@ -354,19 +594,21 @@ def _scheduler_loop(
     interval_minutes: int,
 ) -> None:
     if get_notes_enabled():
-        try:
-            sync_notes(db_path=db_path, qdrant_path=qdrant_path)
-        except Exception:  # noqa: BLE001 - backend must stay healthy if Notes fails
-            pass
+        request_notes_refresh(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            force=True,
+        )
     while not stop_event.wait(max(60, interval_minutes * 60)):
         if stop_event.is_set():
             break
         if not get_notes_enabled():
             continue
-        try:
-            sync_notes(db_path=db_path, qdrant_path=qdrant_path)
-        except Exception:  # noqa: BLE001
-            pass
+        request_notes_refresh(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            force=True,
+        )
 
 
 def start_notes_sync_thread(

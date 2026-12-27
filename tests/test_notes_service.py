@@ -2,19 +2,26 @@ from __future__ import annotations
 
 import shlex
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from backend import notes_service
+from backend.notes_index import get_mirrored_note
 from backend.notes_mcp import NotesMCPClient, NotesMCPError
 from backend.notes_service import (
     ensure_notes_fresh,
     get_notes_status,
     mark_notes_stale,
     notes_are_stale,
+    notes_refresh_in_progress,
     recent_notes,
+    request_notes_refresh,
     retrieve_notes,
     sync_notes,
+    wait_for_notes_refresh,
 )
 from tests.fake_notes_mcp import (
     make_folder,
@@ -26,6 +33,13 @@ from tests.fake_notes_mcp import (
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE_SERVER = ROOT / "tests" / "fake_notes_mcp.py"
+
+
+@pytest.fixture(autouse=True)
+def _drain_background_refresh():
+    wait_for_notes_refresh(timeout=10)
+    yield
+    wait_for_notes_refresh(timeout=10)
 
 
 def _fake_embed(texts: list[str]) -> list[list[float]]:
@@ -184,7 +198,8 @@ def test_sync_status_recent_and_retrieval_with_fake_mcp(
         assert synced["status"] == "synced"
         assert notes_are_stale(db_path) is False
 
-        # Notes-scoped retrieval refreshes a stale mirror before searching.
+        # Notes-scoped retrieval answers from the existing mirror immediately
+        # and kicks off one background refresh instead of blocking chat.
         mark_notes_stale(db_path)
         results_after_refresh, warning_after_refresh = retrieve_notes(
             "oak timber supplier",
@@ -194,8 +209,10 @@ def test_sync_status_recent_and_retrieval_with_fake_mcp(
             refresh_if_stale=True,
             client=client,
         )
-        assert warning_after_refresh is None
+        assert warning_after_refresh
+        assert "background" in warning_after_refresh.lower()
         assert results_after_refresh
+        assert wait_for_notes_refresh(timeout=10)
         assert notes_are_stale(db_path) is False
     finally:
         client.close()
@@ -238,7 +255,8 @@ def test_sync_failure_records_error_and_keeps_backend_stable(
         )
         assert failed["status"] == "error"
         assert "Not authorized" in failed["error"]
-        # Retrieval while MCP is failing degrades gracefully to the empty mirror.
+        # Retrieval while MCP is failing degrades gracefully to the empty
+        # mirror and records the background refresh failure.
         results, warning = retrieve_notes(
             "garden",
             db_path=db_path,
@@ -248,7 +266,10 @@ def test_sync_failure_records_error_and_keeps_backend_stable(
             client=client,
         )
         assert results == []
-        assert warning and "Not authorized" in warning
+        assert warning and "background" in warning.lower()
+        assert wait_for_notes_refresh(timeout=10)
+        failed_status = get_notes_status(db_path=db_path)
+        assert "Not authorized" in failed_status["last_error"]
 
         state = read_state(state_path)
         state["error_tool"] = None
@@ -319,3 +340,327 @@ def test_ensure_fresh_disabled_returns_disabled(
         )
         == {"status": "disabled"}
     )
+
+
+def test_attachment_note_table_text_is_hydrated_and_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SB_NOTES_ENABLED", "1")
+    state_path = tmp_path / "state.json"
+    accounts = [{"name": "iCloud", "id": "acct-icloud"}]
+    folders = [
+        make_folder(
+            "iCloud",
+            "Files",
+            folder_id="folder-files",
+            account_id="acct-icloud",
+        ),
+        make_folder(
+            "iCloud",
+            "Recently Deleted",
+            folder_id="folder-deleted",
+            account_id="acct-icloud",
+        ),
+    ]
+
+    def table_html(reference: str) -> str:
+        return (
+            "<h1>MS-Files</h1>"
+            "<table><tbody>"
+            "<tr><td><div>Company</div></td><td><div>Reference</div></td></tr>"
+            f"<tr><td><div>(Aegon)</div><div>{reference}</div></td>"
+            "<td><div>Checked</div></td></tr>"
+            "</tbody></table>"
+            '<img src="data:image/png;base64,AAAA">'
+        )
+
+    notes = [
+        make_note(
+            "iCloud",
+            "Files",
+            "MS-Files",
+            note_id="note-files",
+            body_html=table_html("40095877"),
+            plaintext="MS-Files\nplain export fallback",
+            modified="2026-12-21T10:00:00Z",
+            attachments=[{"name": "scan.png", "id": "att-1"}],
+            account_id="acct-icloud",
+            folder_id="folder-files",
+        ),
+        make_note(
+            "iCloud",
+            "Files",
+            "Locked Attached",
+            note_id="note-locked-attached",
+            password_protected=True,
+            modified="2026-12-21T10:00:00Z",
+            attachments=[{"name": "secret.png", "id": "att-2"}],
+            account_id="acct-icloud",
+            folder_id="folder-files",
+        ),
+        make_note(
+            "iCloud",
+            "Recently Deleted",
+            "Deleted Attached",
+            note_id="note-deleted-attached",
+            body_html=table_html("99999999"),
+            plaintext="Deleted Attached\n99999999",
+            modified="2026-12-21T10:00:00Z",
+            attachments=[{"name": "scan.png", "id": "att-3"}],
+            account_id="acct-icloud",
+            folder_id="folder-deleted",
+        ),
+    ]
+    write_state(
+        state_path, make_state(accounts=accounts, folders=folders, notes=notes)
+    )
+    db_path = tmp_path / "app.db"
+    qdrant_path = tmp_path / "qdrant"
+    client = NotesMCPClient(command=_command(state_path), timeout=5)
+    try:
+        first = sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            client=client,
+        )
+        assert first["status"] == "ok"
+        assert first["errors"] == []
+        state = read_state(state_path)
+        text_calls = [
+            call for call in state["calls"] if call["tool"] == "get_notes_text"
+        ]
+        assert len(text_calls) == 1
+        assert text_calls[0]["arguments"]["note_ids"] == ["note-files"]
+
+        detail = get_mirrored_note("note-files", db_path=db_path)
+        assert detail is not None
+        assert "(Aegon) 40095877 | Checked |" in detail["content"]
+        assert "base64" not in detail["content"]
+        results, warning = retrieve_notes(
+            "40095877",
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            refresh_if_stale=False,
+            client=client,
+        )
+        assert warning is None
+        assert results and results[0]["note_id"] == "note-files"
+
+        second = sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            client=client,
+        )
+        assert second["stats"]["indexed_notes"] == 0
+        assert second["stats"]["unchanged_notes"] == 2
+        state = read_state(state_path)
+        text_calls = [
+            call for call in state["calls"] if call["tool"] == "get_notes_text"
+        ]
+        assert len(text_calls) == 1
+
+        for note in state["notes"]:
+            if note["id"] == "note-files":
+                note["body_html"] = table_html("40095878")
+                note["modified"] = "2026-12-22T10:00:00Z"
+        write_state(state_path, state)
+
+        third = sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            client=client,
+        )
+        assert third["stats"]["indexed_notes"] == 1
+        state = read_state(state_path)
+        text_calls = [
+            call for call in state["calls"] if call["tool"] == "get_notes_text"
+        ]
+        assert len(text_calls) == 2
+        assert text_calls[-1]["arguments"]["note_ids"] == ["note-files"]
+        detail = get_mirrored_note("note-files", db_path=db_path)
+        assert detail is not None
+        assert "(Aegon) 40095878 | Checked |" in detail["content"]
+        assert "40095877" not in detail["content"]
+        updated_results, _warning = retrieve_notes(
+            "40095878",
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            refresh_if_stale=False,
+            client=client,
+        )
+        assert updated_results and updated_results[0]["note_id"] == "note-files"
+    finally:
+        client.close()
+
+
+def test_attachment_text_fetch_failure_keeps_plaintext_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SB_NOTES_ENABLED", "1")
+    state_path = tmp_path / "state.json"
+    accounts = [{"name": "iCloud", "id": "acct-icloud"}]
+    folders = [
+        make_folder(
+            "iCloud",
+            "Files",
+            folder_id="folder-files",
+            account_id="acct-icloud",
+        )
+    ]
+    notes = [
+        make_note(
+            "iCloud",
+            "Files",
+            "MS-Files",
+            note_id="note-files",
+            body_html=(
+                "<h1>MS-Files</h1><table><tr><td><div>(Aegon)</div>"
+                "<div>40095877</div></td></tr></table>"
+            ),
+            plaintext="MS-Files\nfallback only 40095877",
+            modified="2026-12-21T10:00:00Z",
+            attachments=[{"name": "scan.png", "id": "att-1"}],
+            account_id="acct-icloud",
+            folder_id="folder-files",
+        )
+    ]
+    state = make_state(accounts=accounts, folders=folders, notes=notes)
+    state["error_tool"] = "get_notes_text"
+    state["error_message"] = "simulated attachment read failure"
+    write_state(state_path, state)
+    db_path = tmp_path / "app.db"
+    qdrant_path = tmp_path / "qdrant"
+    client = NotesMCPClient(command=_command(state_path), timeout=5)
+    try:
+        first = sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            client=client,
+        )
+        assert first["status"] == "ok"
+        assert any(
+            "simulated attachment read failure" in str(err.get("error", ""))
+            for err in first["errors"]
+        )
+        detail = get_mirrored_note("note-files", db_path=db_path)
+        assert detail is not None
+        assert "fallback only 40095877" in detail["content"]
+        assert "(Aegon)" not in detail["content"]
+
+        state = read_state(state_path)
+        state["error_tool"] = None
+        state["error_message"] = ""
+        write_state(state_path, state)
+        second = sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            client=client,
+        )
+        assert second["status"] == "ok"
+        assert second["errors"] == []
+        detail = get_mirrored_note("note-files", db_path=db_path)
+        assert detail is not None
+        assert "(Aegon) 40095877 |" in detail["content"]
+        assert "fallback only" not in detail["content"]
+    finally:
+        client.close()
+
+
+def test_retrieve_notes_starts_single_background_refresh_without_blocking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SB_NOTES_ENABLED", "1")
+    db_path = tmp_path / "app.db"
+    qdrant_path = tmp_path / "qdrant"
+    mark_notes_stale(db_path)
+    monkeypatch.setattr(
+        notes_service,
+        "hybrid_retrieve_notes",
+        lambda *_args, **_kwargs: [],
+    )
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[dict] = []
+
+    def slow_sync(**kwargs):
+        calls.append(kwargs)
+        started.set()
+        release.wait(5)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(notes_service, "sync_notes", slow_sync)
+    try:
+        t0 = time.monotonic()
+        results, warning = retrieve_notes(
+            "anything",
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            refresh_if_stale=True,
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert results == []
+        assert warning and "background" in warning.lower()
+        assert started.wait(2)
+
+        _results, warning_again = retrieve_notes(
+            "anything",
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            refresh_if_stale=True,
+        )
+        assert warning_again and "background" in warning_again.lower()
+        assert len(calls) == 1
+        assert notes_refresh_in_progress() is True
+    finally:
+        release.set()
+    assert wait_for_notes_refresh(timeout=5)
+    assert notes_refresh_in_progress() is False
+    assert len(calls) == 1
+
+
+def test_request_notes_refresh_skips_when_sync_lock_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SB_NOTES_ENABLED", "1")
+    db_path = tmp_path / "app.db"
+    qdrant_path = tmp_path / "qdrant"
+    mark_notes_stale(db_path)
+    monkeypatch.setattr(
+        notes_service,
+        "hybrid_retrieve_notes",
+        lambda *_args, **_kwargs: [],
+    )
+
+    def fail_sync(**_kwargs):
+        raise AssertionError("background sync must not start while lock is held")
+
+    monkeypatch.setattr(notes_service, "sync_notes", fail_sync)
+    assert notes_service._SYNC_LOCK.acquire(blocking=False)
+    try:
+        result = request_notes_refresh(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+        )
+        assert result == {"status": "refreshing"}
+        assert notes_refresh_in_progress() is False
+        results, warning = retrieve_notes(
+            "anything",
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            refresh_if_stale=True,
+        )
+        assert results == []
+        assert warning and "background" in warning.lower()
+        assert notes_refresh_in_progress() is False
+    finally:
+        notes_service._SYNC_LOCK.release()

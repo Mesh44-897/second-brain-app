@@ -338,6 +338,16 @@ def notes_get_raw(note_id: str, client: NotesMCPClient | None = None) -> dict[st
     return (client or get_notes_client()).call_tool("get_note_raw", {"note_id": note_id})
 
 
+def notes_get_texts(
+    note_ids: list[str],
+    client: NotesMCPClient | None = None,
+) -> dict[str, Any]:
+    return (client or get_notes_client()).call_tool(
+        "get_notes_text",
+        {"note_ids": [str(note_id) for note_id in note_ids]},
+    )
+
+
 def notes_create(
     account: str,
     folder: str,

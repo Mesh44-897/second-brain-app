@@ -29,6 +29,7 @@ DEFAULT_EMBED_MODEL = "nomic-embed-text"
 DEFAULT_VISION_MODEL = "qwen3-vl:8b"
 DEFAULT_NOTES_SYNC_INTERVAL_MINUTES = 15
 DEFAULT_NOTES_MCP_TIMEOUT_SECONDS = 900
+DEFAULT_CHAT_TIMEOUT_SECONDS = 300.0
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -163,6 +164,18 @@ def get_notes_mcp_timeout_seconds() -> float:
         return max(0.1, float(raw))
     except (TypeError, ValueError):
         return float(DEFAULT_NOTES_MCP_TIMEOUT_SECONDS)
+
+
+def get_chat_timeout_seconds() -> float:
+    raw = _get_with_env_override(
+        "SB_CHAT_TIMEOUT_SECONDS",
+        "CHAT_TIMEOUT_SECONDS",
+        str(DEFAULT_CHAT_TIMEOUT_SECONDS),
+    )
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return float(DEFAULT_CHAT_TIMEOUT_SECONDS)
 
 
 def update_config_file(

@@ -601,8 +601,20 @@ def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack
         chat_panel.get_by_text("Apple Notes warning:", exact=False)
     ).to_be_visible(timeout=30_000)
     expect(
-        chat_panel.get_by_text("Not authorized", exact=False).first
+        chat_panel.get_by_text("Refreshing in the background", exact=False)
     ).to_be_visible()
+
+    def _background_error_recorded() -> bool:
+        with sqlite3.connect(stack.data_dir / "second_brain.db") as conn:
+            row = conn.execute(
+                "SELECT last_error FROM notes_sync_state WHERE id = 1"
+            ).fetchone()
+        return bool(row and "Not authorized" in str(row[0] or ""))
+
+    _wait_until(
+        _background_error_recorded,
+        message="background Notes refresh failure recorded",
+    )
     # Notes tab surfaces the connection error and backend stays healthy.
     open_tab(page, "Apple Notes")
     expect(

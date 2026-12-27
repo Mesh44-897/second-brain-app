@@ -110,3 +110,17 @@ def test_frontend_notes_refresh_timeout_exceeds_backend_sync_time() -> None:
     assert '"/api/notes/refresh"' in frontend_text
     refresh_call = frontend_text.split('"/api/notes/refresh"', 1)[1].split(")", 1)[0]
     assert "timeout=API_NOTES_REFRESH_TIMEOUT_SECONDS" in refresh_call
+
+
+def test_frontend_chat_timeout_exceeds_backend_and_reports_friendly_errors() -> None:
+    frontend_text = (ROOT / "frontend" / "app.py").read_text(encoding="utf-8")
+    config_text = (ROOT / "backend" / "config.py").read_text(encoding="utf-8")
+    main_text = (ROOT / "backend" / "main.py").read_text(encoding="utf-8")
+    assert "DEFAULT_CHAT_TIMEOUT_SECONDS = 300.0" in config_text
+    assert "API_CHAT_TIMEOUT_SECONDS = 330.0" in frontend_text
+    chat_call = frontend_text.split('"/chat"', 1)[1].split(")\n", 1)[0]
+    assert "timeout=API_CHAT_TIMEOUT_SECONDS" in chat_call
+    assert "except httpx2.ReadTimeout:" in frontend_text
+    assert "except httpx2.RequestError:" in frontend_text
+    assert "timeout=get_chat_timeout_seconds()" in main_text
+    assert "except httpx2.TimeoutException as exc:" in main_text

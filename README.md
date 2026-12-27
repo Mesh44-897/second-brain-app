@@ -45,8 +45,12 @@ you explicitly approve a public web search query.
   `Projects` (default), `Notes`, or `Both`, with deterministic phrases such as
   "In my notes..." and citations like
   `[Source: Apple Notes / iCloud · /Notes / Title]`. Locked notes are skipped
-  and counted, notes with attachments are flagged, and create/edit/append/delete
-  writes require approval. Text-only notes support replace and append edits.
+  and counted, notes with attachments are flagged, and attachment-note body
+  text, checklists, and tables are extracted server-side in stripped form and
+  cached by modified timestamp without transferring base64 payloads. Notes
+  chat answers from the existing mirror when it is stale and starts one
+  background refresh instead of blocking. Create/edit/append/delete writes
+  require approval. Text-only notes support replace and append edits.
   Attachment notes stay read-only in live Notes because the live preservation
   test on Dec 26, 2026 found Notes AppleScript replaces or hides attachment
   payloads on body writes; the attachment-safe segmented editor remains gated
@@ -211,7 +215,8 @@ NOTES_ATTACHMENT_EDITS_ENABLED=false
 
 Apple Notes test overrides use `SB_NOTES_ENABLED`,
 `SB_NOTES_MCP_COMMAND`, `SB_NOTES_SYNC_INTERVAL_MINUTES`,
-`SB_NOTES_MCP_TIMEOUT_SECONDS`, and `SB_NOTES_ATTACHMENT_EDITS_ENABLED`.
+`SB_NOTES_MCP_TIMEOUT_SECONDS`, `SB_CHAT_TIMEOUT_SECONDS`, and
+`SB_NOTES_ATTACHMENT_EDITS_ENABLED`.
 
 Resolution order is: real environment variable > `config.env` > built-in
 default. The backend, evals, live smoke test, and `scripts/ops.sh` all read the
@@ -260,9 +265,9 @@ never touch your real projects or database.
 source .venv/bin/activate
 uv pip install -r requirements-dev.txt
 
-python -m pytest tests --ignore=tests/e2e -q   # 130 unit/API tests
+python -m pytest tests --ignore=tests/e2e -q   # 150 unit/API tests
 playwright install chromium
-python -m pytest tests/e2e -q                  # 24 browser E2E tests
+python -m pytest tests/e2e -q                  # 25 browser E2E tests
 python tests/evals/run_evals.py                # local-model eval benchmark
 ```
 
@@ -306,8 +311,10 @@ python tests/e2e/live_notes_audit.py --yes
 - **Apple Notes stays local:** the MCP server and AppleScript run on this Mac,
   note text is mirrored only under `second-brain-data/` (and included in
   rolling backups), locked notes are skipped and never read, and inline base64
-  images are stripped before mirroring. The Notes password is never requested
-  or stored.
+  images are stripped before mirroring. Attachment-note text hydration returns
+  only server-extracted stripped text to the backend and never sends base64
+  payloads through MCP or into the mirror. The Notes password is never
+  requested or stored.
 - **Approval-gated Apple Notes writes:** create/edit/append/delete proposals
   are pending until approved, payload SHA-256 bound, single-use, and reject
   stale edits, locked notes, and delete targets already in a trash folder.

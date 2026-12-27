@@ -37,7 +37,10 @@ class _NotesHTMLParser(HTMLParser):
         self.skip_depth = 0
         self.line_has_text = False
         self.in_row = False
-        self.in_li = False
+        self.in_cell = False
+        self.cell_parts: list[str] = []
+        self.row_cells: list[str] = []
+        self.table_depth = 0
 
     def _append(self, text: str) -> None:
         if not text:
@@ -45,6 +48,32 @@ class _NotesHTMLParser(HTMLParser):
         self.parts.append(text)
         if text.strip():
             self.line_has_text = True
+
+    def _cell_space(self) -> None:
+        if not self.in_cell:
+            return
+        joined = "".join(self.cell_parts)
+        if joined and not joined.endswith((" ", "\n", "\t")):
+            self.cell_parts.append(" ")
+
+    def _finish_cell(self) -> None:
+        if not self.in_cell:
+            return
+        cell_text = re.sub(r"\s+", " ", "".join(self.cell_parts)).strip()
+        self.row_cells.append(cell_text)
+        self.cell_parts = []
+        self.in_cell = False
+
+    def _finish_row(self) -> None:
+        if not self.in_row:
+            return
+        if self.in_cell:
+            self._finish_cell()
+        if self.row_cells and any(cell for cell in self.row_cells):
+            self._append(" | ".join(self.row_cells) + " |")
+        self.in_row = False
+        self.row_cells = []
+        self._newline()
 
     def _newline(self) -> None:
         if not self.parts:
@@ -54,6 +83,23 @@ class _NotesHTMLParser(HTMLParser):
         self.parts.append("\n")
         self.line_has_text = False
 
+    def _checklist_marker(self, attr_map: dict[str, str]) -> str | None:
+        classes = attr_map.get("class", "").lower()
+        if (
+            "checked" in classes
+            or attr_map.get("data-checked", "").lower() == "true"
+            or "done" in classes
+        ):
+            return "[x] "
+        if (
+            "checkbox" in classes
+            or "checklist" in classes
+            or "todo" in classes
+            or attr_map.get("data-checked", "").lower() == "false"
+        ):
+            return "[ ] "
+        return None
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
         attr_map = {name.lower(): (value or "") for name, value in attrs}
@@ -62,7 +108,35 @@ class _NotesHTMLParser(HTMLParser):
             return
         if self.skip_depth:
             return
-        if tag in HEADING_TAGS:
+
+        if self.in_cell:
+            if tag in ("td", "th"):
+                self._finish_cell()
+                self.in_cell = True
+                self.cell_parts = []
+            elif tag == "br":
+                self._cell_space()
+            elif tag == "li":
+                self._cell_space()
+                self.cell_parts.append(self._checklist_marker(attr_map) or "- ")
+            elif tag == "input" and attr_map.get("type", "").lower() == "checkbox":
+                marker = "[x] " if "checked" in attr_map else "[ ] "
+                self.cell_parts.append(marker)
+            elif tag in BLOCK_TAGS or tag in HEADING_TAGS or tag in ("tr", "table"):
+                self._cell_space()
+            return
+
+        if tag == "table":
+            self._newline()
+            self.table_depth += 1
+        elif tag == "tr" and self.table_depth:
+            self._newline()
+            self.in_row = True
+            self.row_cells = []
+        elif tag in ("td", "th") and self.in_row:
+            self.in_cell = True
+            self.cell_parts = []
+        elif tag in HEADING_TAGS:
             self._newline()
             self._append("#" * HEADING_TAGS[tag] + " ")
         elif tag in ("p", "div"):
@@ -70,44 +144,20 @@ class _NotesHTMLParser(HTMLParser):
         elif tag == "br":
             self.parts.append("\n")
             self.line_has_text = False
-        elif tag in ("ul", "ol", "table", "pre", "blockquote"):
+        elif tag in ("ul", "ol", "pre", "blockquote"):
             self._newline()
         elif tag == "li":
             self._newline()
-            self.in_li = True
-            classes = attr_map.get("class", "").lower()
-            if (
-                "checked" in classes
-                or attr_map.get("data-checked", "").lower() == "true"
-                or "done" in classes
-            ):
-                self._append("[x] ")
-            elif (
-                "checkbox" in classes
-                or "checklist" in classes
-                or "todo" in classes
-                or attr_map.get("data-checked", "").lower() == "false"
-            ):
-                self._append("[ ] ")
-            else:
-                self._append("- ")
+            marker = self._checklist_marker(attr_map)
+            self._append(marker or "- ")
         elif tag == "input" and attr_map.get("type", "").lower() == "checkbox":
             marker = "[x] " if "checked" in attr_map else "[ ] "
             joined = "".join(self.parts)
             if joined.endswith("- "):
-                # Replace the default list bullet with a checklist marker.
                 self.parts = [joined[:-2], marker]
                 self.line_has_text = True
             else:
                 self._append(marker)
-        elif tag == "tr":
-            self._newline()
-            self.in_row = True
-        elif tag in ("td", "th"):
-            if self.line_has_text:
-                self._append(" | ")
-        elif tag == "blockquote":
-            self._append("> ")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
@@ -121,22 +171,34 @@ class _NotesHTMLParser(HTMLParser):
             return
         if self.skip_depth:
             return
-        if tag in HEADING_TAGS or tag in BLOCK_TAGS or tag == "tr":
-            if tag == "tr" and self.in_row:
-                if self.line_has_text:
-                    self._append(" |")
-                self.in_row = False
+
+        if self.in_cell:
+            if tag in ("td", "th"):
+                self._finish_cell()
+            elif tag in BLOCK_TAGS or tag in HEADING_TAGS or tag in ("li", "tr", "table"):
+                self._cell_space()
+            return
+
+        if tag == "tr" and self.in_row:
+            self._finish_row()
+        elif tag == "table" and self.table_depth:
+            if self.in_row:
+                self._finish_row()
+            self.table_depth -= 1
+            self._newline()
+        elif tag in HEADING_TAGS or tag in BLOCK_TAGS:
             self._newline()
         elif tag == "li":
-            self.in_li = False
             self._newline()
-        elif tag in ("td", "th"):
-            self.line_has_text = True
 
     def handle_data(self, data: str) -> None:
         if self.skip_depth or not data:
             return
-        self._append(data.replace("\xa0", " "))
+        cleaned = data.replace("\xa0", " ")
+        if self.in_cell:
+            self.cell_parts.append(cleaned)
+        else:
+            self._append(cleaned)
 
 
 def html_to_text(html_body: str) -> str:

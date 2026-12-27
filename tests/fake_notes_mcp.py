@@ -26,6 +26,12 @@ import sys
 import time
 from typing import Any
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from backend.notes_text import html_to_text
+
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "fake-apple-notes"
 SERVER_VERSION = "1.0.0"
@@ -35,6 +41,11 @@ TOOLS = [
     {"name": "export_notes", "description": "Export", "inputSchema": {"type": "object"}},
     {"name": "get_note", "description": "Get note", "inputSchema": {"type": "object"}},
     {"name": "get_note_raw", "description": "Get raw note", "inputSchema": {"type": "object"}},
+    {
+        "name": "get_notes_text",
+        "description": "Extract stripped text for multiple notes",
+        "inputSchema": {"type": "object"},
+    },
     {"name": "create_note", "description": "Create note", "inputSchema": {"type": "object"}},
     {"name": "update_note", "description": "Update note", "inputSchema": {"type": "object"}},
     {"name": "replace_note_html", "description": "Replace note HTML", "inputSchema": {"type": "object"}},
@@ -185,7 +196,9 @@ def _derive_folders(state: dict[str, Any]) -> list[dict[str, Any]]:
     return folders
 
 
-def _export_payload(state: dict[str, Any]) -> dict[str, Any]:
+def _export_payload(
+    state: dict[str, Any], *, omit_attachment_bodies: bool = False
+) -> dict[str, Any]:
     accounts = state.get("accounts") or []
     folders = _derive_folders(state)
     notes: list[dict[str, Any]] = []
@@ -202,6 +215,10 @@ def _export_payload(state: dict[str, Any]) -> dict[str, Any]:
             or note["attachment_count"]
             or "<img" in str(note.get("body_html") or "").lower()
         )
+        if omit_attachment_bodies and note["has_attachments"]:
+            # Mirror the real export path: attachment bodies are fetched
+            # separately via get_notes_text without bulk base64 payloads.
+            note["body_html"] = ""
         notes.append(note)
     recently_deleted = [
         {
@@ -249,6 +266,11 @@ def _find_folder(
     return None
 
 
+def _fake_text_from_html(raw_html: str) -> str:
+    # Match the real MCP server exactly and keep table parsing consistent.
+    return html_to_text(raw_html).strip()
+
+
 def _run_tool(state: dict[str, Any], name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     if name == "status":
         folders = _derive_folders(state)
@@ -273,7 +295,7 @@ def _run_tool(state: dict[str, Any], name: str, arguments: dict[str, Any]) -> di
             },
         }
     if name == "export_notes":
-        return _export_payload(state)
+        return _export_payload(state, omit_attachment_bodies=True)
     if name == "get_note":
         note_id = str(arguments.get("note_id") or "").strip()
         note = _find_note(state, note_id)
@@ -289,6 +311,46 @@ def _run_tool(state: dict[str, Any], name: str, arguments: dict[str, Any]) -> di
         payload = _export_payload({**state, "notes": [note]})["notes"][0]
         # Fake bodies are already raw; real server raw tool preserves inline data.
         return {"note": payload}
+    if name == "get_notes_text":
+        raw_ids = arguments.get("note_ids")
+        if not isinstance(raw_ids, list):
+            raise ValueError("note_ids must be a list.")
+        notes: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for raw_id in raw_ids:
+            note_id = str(raw_id or "").strip()
+            if not note_id or note_id in seen_ids:
+                continue
+            seen_ids.add(note_id)
+            note = _find_note(state, note_id)
+            if note is None:
+                errors.append({"note_id": note_id, "error": "Apple Note not found."})
+                continue
+            if note.get("password_protected"):
+                notes.append(
+                    {
+                        "id": note_id,
+                        "found": True,
+                        "password_protected": True,
+                        "text": "",
+                        "error": "",
+                    }
+                )
+                continue
+            raw_html = str(note.get("body_html") or "")
+            extracted = _fake_text_from_html(raw_html)
+            text = extracted or str(note.get("plaintext") or "").strip()
+            notes.append(
+                {
+                    "id": note_id,
+                    "found": True,
+                    "password_protected": False,
+                    "text": text,
+                    "error": "",
+                }
+            )
+        return {"notes": notes, "errors": errors}
     if name == "create_note":
         account = str(arguments.get("account") or "").strip()
         folder = str(arguments.get("folder") or "").strip()

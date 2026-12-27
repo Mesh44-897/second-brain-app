@@ -72,3 +72,57 @@ def test_note_body_text_strips_only_matching_leading_title() -> None:
         note_body_text("Other Title", "# Garden Plans\nUse wool.")
         == "# Garden Plans\nUse wool."
     )
+
+
+def test_html_to_text_normalizes_apple_notes_nested_table_cells() -> None:
+    html_body = (
+        '<p>Before</p>'
+        '<table><tbody>'
+        '<tr>'
+        '<td><div><b>Company</b></div></td>'
+        '<td><div>Reference</div></td>'
+        '<td><div>Notes</div></td>'
+        '<td><br></td>'
+        '</tr>'
+        '<tr>'
+        '<td><div>(Aegon)</div><div>40095877</div></td>'
+        '<td><div><font>Line one</font><br></div><div>Line two</div></td>'
+        '<td><br></td>'
+        '<td><div>Checked</div></td>'
+        '</tr>'
+        '</tbody></table>'
+        '<p>After</p>'
+    )
+
+    text = html_to_text(html_body)
+
+    assert text.splitlines() == [
+        "Before",
+        "Company | Reference | Notes | |",
+        "(Aegon) 40095877 | Line one Line two | | Checked |",
+        "After",
+    ]
+    assert "\n |" not in text
+
+
+def test_html_to_text_keeps_each_apple_notes_table_row_on_one_line() -> None:
+    html_body = (
+        "<div>Intro</div>"
+        "<table>"
+        "<tr><th>Step</th><th>Status</th></tr>"
+        "<tr><td><div>Cut timber<br>to length</div></td>"
+        "<td><div>Checked</div></td></tr>"
+        "<tr><td></td><td></td></tr>"
+        "</table>"
+        "<div>Outro</div>"
+    )
+
+    text = html_to_text(html_body)
+
+    assert text.splitlines() == [
+        "Intro",
+        "Step | Status |",
+        "Cut timber to length | Checked |",
+        "Outro",
+    ]
+    assert "to length |" in text

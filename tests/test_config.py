@@ -86,6 +86,16 @@ def test_getters_follow_environment_override(monkeypatch) -> None:
     assert get_vision_model() == "custom-vision:8b"
 
 
+def test_chat_timeout_setting_defaults_and_overrides(monkeypatch) -> None:
+    monkeypatch.delenv("SB_CHAT_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.setattr(config, "CONFIG_FILE", Path("/nonexistent/config.env"))
+    assert config.get_chat_timeout_seconds() == 300.0
+    monkeypatch.setenv("SB_CHAT_TIMEOUT_SECONDS", "42.5")
+    assert config.get_chat_timeout_seconds() == 42.5
+    monkeypatch.setenv("SB_CHAT_TIMEOUT_SECONDS", "invalid")
+    assert config.get_chat_timeout_seconds() == 300.0
+
+
 def test_update_config_file_updates_in_place_and_appends(tmp_path: Path) -> None:
     path = tmp_path / "config.env"
     path.write_text(

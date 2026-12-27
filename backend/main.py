@@ -77,6 +77,7 @@ from backend.research import (
 )
 from backend.config import (
     get_chat_model,
+    get_chat_timeout_seconds,
     get_notes_attachment_edits_enabled,
     get_notes_enabled,
     get_ollama_base_url,
@@ -417,7 +418,7 @@ def query_ollama(
         "think": False,
     }
 
-    with httpx2.Client(timeout=60.0, trust_env=False) as client:
+    with httpx2.Client(timeout=get_chat_timeout_seconds(), trust_env=False) as client:
         response = client.post(f"{get_ollama_base_url()}/api/chat", json=payload)
         response.raise_for_status()
         data = response.json()
@@ -755,6 +756,15 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
         else:
             detail = f"Local Ollama service error: {exc}"
         raise HTTPException(status_code=502, detail=detail) from exc
+    except httpx2.TimeoutException as exc:
+        timeout_seconds = int(get_chat_timeout_seconds())
+        raise HTTPException(
+            status_code=504,
+            detail=(
+                f"Local AI chat timed out after {timeout_seconds} seconds. "
+                "Try again or ask a shorter question."
+            ),
+        ) from exc
     except httpx2.HTTPError as exc:
         raise HTTPException(
             status_code=502,

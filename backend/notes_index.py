@@ -213,7 +213,8 @@ CREATE TABLE IF NOT EXISTS notes (
     has_attachments INTEGER NOT NULL DEFAULT 0,
     attachment_count INTEGER NOT NULL DEFAULT 0,
     locked INTEGER NOT NULL DEFAULT 0,
-    indexed_at TEXT NOT NULL DEFAULT ''
+    indexed_at TEXT NOT NULL DEFAULT '',
+    attachment_text_modified_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -246,6 +247,11 @@ def init_notes_db(db_path: Path = DEFAULT_DB_PATH) -> None:
         if "folder_path" not in columns:
             conn.execute(
                 "ALTER TABLE notes ADD COLUMN folder_path TEXT NOT NULL DEFAULT ''"
+            )
+        if "attachment_text_modified_at" not in columns:
+            conn.execute(
+                "ALTER TABLE notes ADD COLUMN attachment_text_modified_at "
+                "TEXT NOT NULL DEFAULT ''"
             )
 
 
@@ -290,6 +296,7 @@ def note_source_hash(
     locked: bool,
     has_attachments: bool,
     attachment_count: int,
+    attachment_text_modified_at: str = "",
 ) -> str:
     parts = [
         str(note.get("account") or ""),
@@ -305,6 +312,12 @@ def note_source_hash(
         str(attachment_count),
         content_text,
     ]
+    # Keep existing hashes stable until an attachment note's stripped body
+    # text has actually been fetched and cached.
+    if attachment_text_modified_at:
+        parts.extend(
+            ["attachment_text_modified", attachment_text_modified_at]
+        )
     digest = hashlib.sha256()
     for part in parts:
         digest.update(part.encode("utf-8"))
@@ -394,12 +407,16 @@ def sync_notes_keyword_index(
                 attachment_count += att_count
 
             title = str(note.get("title") or note.get("name") or "")
+            attachment_text_modified_at = str(
+                note.get("_attachment_text_modified_at") or ""
+            )
             source_hash = note_source_hash(
                 note,
                 content_text,
                 locked=locked,
                 has_attachments=attached,
                 attachment_count=att_count,
+                attachment_text_modified_at=attachment_text_modified_at,
             )
             if existing_map.get(note_id) == source_hash:
                 unchanged_count += 1
@@ -421,9 +438,10 @@ def sync_notes_keyword_index(
                 INSERT OR REPLACE INTO notes (
                     id, account, account_id, folder, folder_id, folder_path, title,
                     content, created_at, modified_at, source_hash,
-                    has_attachments, attachment_count, locked, indexed_at
+                    has_attachments, attachment_count, locked, indexed_at,
+                    attachment_text_modified_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     note_id,
@@ -441,6 +459,7 @@ def sync_notes_keyword_index(
                     att_count,
                     1 if locked else 0,
                     now_iso,
+                    attachment_text_modified_at,
                 ),
             )
             changed_count += 1
@@ -587,6 +606,31 @@ def get_notes_sync_state(db_path: Path = DEFAULT_DB_PATH) -> dict:
             "attachment_notes_count": int(mirror_row["attachment_notes"] or 0),
             "attachment_count": int(mirror_row["attachments"] or 0),
         },
+    }
+
+
+def get_attachment_text_cache(
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict[str, dict[str, str]]:
+    """Return cached stripped text metadata for unlocked attachment notes."""
+    init_notes_db(db_path)
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, modified_at, content, attachment_text_modified_at
+            FROM notes
+            WHERE has_attachments = 1 AND locked = 0
+            """
+        ).fetchall()
+    return {
+        str(row["id"]): {
+            "modified_at": str(row["modified_at"] or ""),
+            "content": str(row["content"] or ""),
+            "attachment_text_modified_at": str(
+                row["attachment_text_modified_at"] or ""
+            ),
+        }
+        for row in rows
     }
 
 

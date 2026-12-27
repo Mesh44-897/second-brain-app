@@ -15,6 +15,7 @@ from backend.notes_mcp import (
     notes_export,
     notes_get,
     notes_get_raw,
+    notes_get_texts,
     notes_status,
     notes_update,
     reset_notes_client,
@@ -90,6 +91,7 @@ def test_mcp_client_initialize_tools_and_typed_reads(tmp_path: Path) -> None:
             "export_notes",
             "get_note",
             "get_note_raw",
+            "get_notes_text",
             "create_note",
             "update_note",
             "replace_note_html",
@@ -112,6 +114,12 @@ def test_mcp_client_initialize_tools_and_typed_reads(tmp_path: Path) -> None:
 
         raw_fetched = notes_get_raw("note-garden", client=client)
         assert raw_fetched["note"]["title"] == "Garden Plans"
+
+        texts = notes_get_texts(["note-garden", "note-locked"], client=client)
+        text_by_id = {item["id"]: item for item in texts["notes"]}
+        assert "sheep wool insulation" in text_by_id["note-garden"]["text"]
+        assert text_by_id["note-locked"]["password_protected"] is True
+        assert text_by_id["note-locked"]["text"] == ""
 
         with pytest.raises(NotesMCPError, match="not found"):
             notes_get("missing-note", client=client)

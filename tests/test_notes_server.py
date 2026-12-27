@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from backend import notes_server as ns
 
 
@@ -136,11 +138,21 @@ def test_read_scripts_avoid_notes_property_variable_collision() -> None:
         assert "set plainText to" not in script
         assert "set bodyValue" in script
         assert "set bodyText to" not in script
-    # The notes password-protected property is only reliable through a
-    # whose-filter; direct access fails with AppleScript error -1700.
-    for script in (ns.EXPORT_SCRIPT, ns.GET_NOTE_SCRIPT):
-        assert "whose password protected is true" in script
-        assert "|password protected| of" not in script
+    # Bulk export uses Notes' whose-filter to collect locked note ids.
+    assert "whose password protected is true" in ns.EXPORT_SCRIPT
+    # Direct single-note lookup resolves the note id and checks protection in
+    # one AppleEvent; it must fail closed and never traverse every folder.
+    assert "note id targetId" in ns.GET_NOTE_SCRIPT
+    assert "password protected of targetNote" in ns.GET_NOTE_SCRIPT
+    assert "whose password protected is true" not in ns.GET_NOTE_SCRIPT
+    assert "subFolders" not in ns.GET_NOTE_SCRIPT
+    assert "read error " in ns.GET_NOTE_SCRIPT
+    # Batch stripped-text extraction is read-only and fails closed for locked
+    # notes without traversing folder trees.
+    assert "note id targetId" in ns.GET_NOTES_TEXT_SCRIPT
+    assert "password protected of targetNote" in ns.GET_NOTES_TEXT_SCRIPT
+    assert "subFolders" not in ns.GET_NOTES_TEXT_SCRIPT
+    assert "read error " in ns.GET_NOTES_TEXT_SCRIPT
 
 
 def test_update_and_delete_scripts_return_results_without_mutating_refs() -> None:
@@ -163,9 +175,8 @@ def test_update_and_delete_scripts_return_results_without_mutating_refs() -> Non
     # argv, because inline base64 bodies can exceed macOS argument limits.
     assert "read (POSIX file htmlPath) as «class utf8»" in ns.REPLACE_NOTE_HTML_SCRIPT
     assert "set htmlBody to item 2 of argv" not in ns.REPLACE_NOTE_HTML_SCRIPT
-    for script in (ns.EXPORT_SCRIPT, ns.STATUS_SCRIPT, ns.GET_NOTE_SCRIPT):
-        assert "subFolders" in script
     for script in (ns.EXPORT_SCRIPT, ns.STATUS_SCRIPT):
+        assert "subFolders" in script
         assert "container of f" in script
 
 
@@ -293,4 +304,73 @@ def test_tool_wrappers_use_argv_and_never_interpolate_note_text(
         ns._dispatch_tool("unknown", {})
 
 
-import pytest  # noqa: E402  (kept near tests using it)
+
+def test_get_notes_text_extracts_table_and_isolates_locked_and_errors(
+    monkeypatch,
+) -> None:
+    fields = lambda *values: ns.FIELD_SEP.join(str(v) for v in values)  # noqa: E731
+    calls: list[list[str]] = []
+
+    def fake_run(script: str, args: list[str] | None = None) -> str:
+        assert script is ns.GET_NOTES_TEXT_SCRIPT
+        argv = list(args or [])
+        calls.append(argv)
+        out_dir = Path(argv[0])
+        for index, note_id in enumerate(argv[1:], start=1):
+            if note_id == "note-table":
+                raw = fields(
+                    "N",
+                    note_id,
+                    (
+                        "<h1>Files</h1><table><tbody><tr>"
+                        "<td><div>(Aegon)</div><div>40095877</div></td>"
+                        "<td><div>Checked</div></td></tr></tbody></table>"
+                        '<img src="data:image/png;base64,AAAA">'
+                    ),
+                    "fallback",
+                )
+            elif note_id == "note-locked":
+                raw = fields("P", note_id)
+            elif note_id == "note-missing":
+                raw = fields("M", note_id)
+            else:
+                raw = fields("E", note_id, "read error -1728: unavailable")
+            (out_dir / f"{index}.txt").write_text(raw, encoding="utf-8")
+        return "OK"
+
+    monkeypatch.setattr(ns, "_run_applescript", fake_run)
+    result = ns.tool_get_notes_text(
+        {
+            "note_ids": [
+                "note-table",
+                "note-table",
+                "note-locked",
+                "note-missing",
+                "note-error",
+                "",
+            ]
+        }
+    )
+    assert len(calls) == 1
+    assert calls[0][1:] == [
+        "note-table",
+        "note-locked",
+        "note-missing",
+        "note-error",
+    ]
+    notes_by_id = {item["id"]: item for item in result["notes"]}
+    table = notes_by_id["note-table"]
+    assert table["password_protected"] is False
+    assert "(Aegon) 40095877 | Checked |" in table["text"]
+    assert "base64" not in table["text"]
+    assert "AAAA" not in table["text"]
+    locked = notes_by_id["note-locked"]
+    assert locked["password_protected"] is True
+    assert locked["text"] == ""
+    errors = {item["note_id"]: item["error"] for item in result["errors"]}
+    assert "not found" in errors["note-missing"].lower()
+    assert "read error" in errors["note-error"]
+
+    with pytest.raises(ValueError):
+        ns.tool_get_notes_text({"note_ids": "note-table"})
+    assert ns.tool_get_notes_text({"note_ids": []}) == {"notes": [], "errors": []}
