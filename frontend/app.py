@@ -2295,5 +2295,5 @@ with tab_backups:
             )
     st.caption(
         "Restore (services stopped): `python -m backend.backups restore <snapshot> "
-        "--target-root . --force` — see docs/OPERATIONS.md."
+        "--target-root . --force`. Keep a verified backup before restoring."
     )

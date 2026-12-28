@@ -184,7 +184,7 @@ Open <http://127.0.0.1:8501> and create your local account on first visit.
 Private data directories (`projects/`, `second-brain-data/`, `backup/`) are
 created on first use and ignored by Git. The backend starts an Apple Notes
 mirror sync in the background; the first real sync asks macOS for permission to
-control Notes.app (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+control Notes.app.
 
 ### Run in the background with launchd (optional, macOS)
 
@@ -197,8 +197,8 @@ bash scripts/ops.sh notes status  # read-only Apple Notes MCP status check
 bash scripts/uninstall_launchd.sh # unload agents, data and logs are kept
 ```
 
-See [docs/OPERATIONS.md](docs/OPERATIONS.md) for the full operations, backup,
-restore, and troubleshooting runbook.
+Back up your local data with `bash scripts/ops.sh backup` and keep a verified
+snapshot before restoring or running maintenance commands.
 
 ## Configuration
 
@@ -278,8 +278,7 @@ approved DuckDuckGo query):
 python tests/e2e/live_smoke.py
 ```
 
-Optional opt-in read-only Apple Notes audit (only after a verified backup; see
-[docs/OPERATIONS.md](docs/OPERATIONS.md)):
+Optional opt-in read-only Apple Notes audit (only after a verified backup):
 
 ```bash
 python tests/e2e/live_notes_audit.py --yes
@@ -332,8 +331,7 @@ python tests/e2e/live_notes_audit.py --yes
 
 Limitations: this is a single-user local app, not a hardened multi-user server.
 Anyone with access to your macOS account and files can read the local data.
-Review [docs/OPERATIONS.md](docs/OPERATIONS.md) before relying on backups for
-important data.
+Keep a verified backup before relying on backups for important data.
 
 ## Repository layout
 
@@ -341,7 +339,7 @@ important data.
 backend/              FastAPI app and core modules
 frontend/             Streamlit UI
 scripts/              launchd templates + ops/install helpers
-docs/                 Operations runbook, learning guide, setup notes, screenshots
+docs/                 Setup notes and screenshots
 tests/                Unit/API tests, isolated Playwright E2E, synthetic fixtures
 tests/evals/          Local model benchmark runner
 config.env            Single-source model configuration
@@ -351,10 +349,7 @@ requirements-dev.txt  Test/dev dependencies
 
 ## Documentation
 
-- [Operations, backups & recovery](docs/OPERATIONS.md)
-- [Developer & architecture learning guide](docs/LEARNING_GUIDE.md)
 - [Ollama local setup notes](docs/ollama-setup.md)
-- [Milestone 2 historical chat note](docs/backend-chat.md)
 
 ## Roadmap
 

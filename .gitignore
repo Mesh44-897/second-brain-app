@@ -30,10 +30,12 @@ second-brain-data/
 private-data/
 models/
 
-# Personal development diary (kept local only)
+# Personal development diary and local-only runbooks (kept local only)
 docs/PROGRESS.md
 docs/TODO.md
 docs/LEARNING_GUIDE.md
+docs/OPERATIONS.md
+docs/backend-chat.md
 
 # Browser E2E failure artifacts
 tests/e2e/artifacts/
