@@ -7,7 +7,7 @@ import re
 
 VALID_SCOPES = ("projects", "notes", "both")
 NOTE_PROPOSAL_PATTERN = re.compile(
-    r"<<<NOTE_PROPOSAL\b(.*?)NOTE_PROPOSAL>>>",
+    r"<<<NOTE_PROPOSAL\b(.*?)NOTE_PROPOSAL>{1,3}",
     re.DOTALL,
 )
 
@@ -129,3 +129,115 @@ def extract_note_proposal_from_reply(reply_text: str) -> tuple[str, dict | None]
         "title": title,
         "content": content,
     }
+
+
+_PROJECT_REFERENCE_PATTERN = re.compile(r"\bprojects/([A-Za-z0-9._/-]+)", re.IGNORECASE)
+
+
+def referenced_project_from_message(
+    message: str,
+    known_paths: list[str] | None = None,
+) -> str | None:
+    """Return the single project path referenced as projects/<path> in a message."""
+    candidates: list[str] = []
+    known = [str(path).strip("/") for path in (known_paths or []) if str(path).strip("/")]
+    for match in _PROJECT_REFERENCE_PATTERN.finditer(message or ""):
+        raw = match.group(1).strip().strip(".,;:)]}\"'").rstrip("/")
+        if not raw:
+            continue
+        if known:
+            matched = next(
+                (
+                    path
+                    for path in known
+                    if raw.casefold() == path.casefold()
+                    or raw.casefold().startswith(path.casefold() + "/")
+                ),
+                None,
+            )
+            if matched is None:
+                continue
+            raw = matched
+        if raw not in candidates:
+            candidates.append(raw)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def note_content_looks_like_project_placeholder(
+    content: str,
+    *,
+    title: str,
+    project_rel_path: str,
+) -> bool:
+    """Detect thin project-reference bodies such as a title or path alone."""
+    text = str(content or "").strip()
+    if not text:
+        return True
+    compact = re.sub(r"\s+", " ", text)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(compact) >= 200 and len(lines) >= 2:
+        return False
+    lowered = compact.casefold()
+    rel = str(project_rel_path or "").strip("/").casefold()
+    title_folded = str(title or "").strip().casefold()
+    mentions_project = bool(rel) and (
+        f"projects/{rel}" in lowered or rel in lowered
+    )
+    mentions_title = bool(title_folded) and title_folded in lowered
+    residual = lowered
+    if rel:
+        residual = residual.replace(f"projects/{rel}", " ").replace(rel, " ")
+    if title_folded:
+        residual = residual.replace(title_folded, " ")
+    residual_alnum = re.sub(r"[^a-z0-9]+", "", residual)
+    if len(compact) < 80 and (
+        mentions_project
+        or mentions_title
+        or " in notes" in lowered
+        or lowered.startswith(("add ", "save "))
+    ):
+        return True
+    if len(lines) == 1 and (mentions_project or mentions_title) and len(residual_alnum) <= 40:
+        return True
+    if (
+        len(compact) < 200
+        and (mentions_project or mentions_title)
+        and len(residual_alnum) <= 20
+    ):
+        return True
+    return False
+
+
+def build_project_note_content(
+    project_rel_path: str,
+    title: str,
+    retrieved_chunks: list[dict] | None,
+) -> str:
+    """Build a deterministic note body from retrieved project chunks."""
+    rel = str(project_rel_path or "").strip("/")
+    sections: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for chunk in retrieved_chunks or []:
+        chunk_project = str(chunk.get("project_rel_path") or "").strip("/")
+        if chunk_project != rel:
+            continue
+        file_rel = str(chunk.get("file_rel_path") or "").strip()
+        text = str(chunk.get("content") or "").strip()
+        if not text:
+            continue
+        key = (file_rel, text)
+        if key in seen:
+            continue
+        seen.add(key)
+        sections.append((file_rel, text))
+    if not sections:
+        return ""
+    lines: list[str] = []
+    if str(title or "").strip():
+        lines.append(f"Project: {str(title).strip()}")
+    lines.append(f"Path: projects/{rel}/")
+    for file_rel, text in sections:
+        lines.append("")
+        lines.append(file_rel or "Project notes")
+        lines.append(text)
+    return "\n".join(lines).strip()

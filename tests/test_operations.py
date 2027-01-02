@@ -112,6 +112,18 @@ def test_frontend_notes_refresh_timeout_exceeds_backend_sync_time() -> None:
     assert "timeout=API_NOTES_REFRESH_TIMEOUT_SECONDS" in refresh_call
 
 
+def test_frontend_notes_decision_timeout_covers_slow_notes_writes() -> None:
+    frontend_text = (ROOT / "frontend" / "app.py").read_text(encoding="utf-8")
+    assert "API_NOTES_DECISION_TIMEOUT_SECONDS = 1200.0" in frontend_text
+    for approve in ("True", "False"):
+        marker = f'{{"approve": {approve}}},'
+        assert marker in frontend_text
+        chunk = frontend_text.split(marker, 1)[1][:160]
+        assert "timeout=API_NOTES_DECISION_TIMEOUT_SECONDS" in chunk
+    assert "Apple Notes approval is still running on the backend" in frontend_text
+    assert "except httpx2.ReadTimeout:" in frontend_text
+
+
 def test_frontend_chat_timeout_exceeds_backend_and_reports_friendly_errors() -> None:
     frontend_text = (ROOT / "frontend" / "app.py").read_text(encoding="utf-8")
     config_text = (ROOT / "backend" / "config.py").read_text(encoding="utf-8")

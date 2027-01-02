@@ -93,8 +93,11 @@ from backend.notes_approvals import (
 )
 from backend.notes_chat import (
     NOTE_PROPOSAL_PATTERN,
+    build_project_note_content,
     extract_note_proposal_from_reply,
     normalize_scope,
+    note_content_looks_like_project_placeholder,
+    referenced_project_from_message,
     resolve_chat_scope,
 )
 from backend.notes_index import EXCLUDED_FOLDERS
@@ -170,6 +173,15 @@ def build_system_prompt(
             "Use the folder path exactly as listed in this synced Apple Notes folder list: "
             f"{folder_text}. "
             "Use account only when needed to disambiguate the folder. "
+            "For JSON content, use \\n escapes for line breaks and keep all text inside one JSON string. "
+            "When the user asks to add or save a project to Apple Notes (for example, "
+            "'add projects/... to my Mac Notes') and does not provide exact note text, "
+            "write a useful note body from the retrieved project files: include the project name "
+            "and path, then concise plain-text sections or bullets with the key facts, measurements, "
+            "decisions, and next actions present in the retrieved context. "
+            "Never use a placeholder such as a bare project path, a title followed by 'in notes', "
+            "or a note that merely repeats the request. "
+            "End the block with exactly NOTE_PROPOSAL>>>. "
             "Do not use a project file PROPOSAL for an Apple Notes request. "
             "The note is only created after the user approves it in Pending Approvals."
         )
@@ -800,13 +812,14 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
     ]
     use_vision = bool(images_base64)
     chat_model = get_vision_model() if use_vision else get_chat_model()
+    all_projects = list_projects(db_path=db_path)
     try:
         result = query_ollama(
             cleaned,
             history=history_for_model,
             project_rel_path=request.project_rel_path,
             retrieved_chunks=retrieved,
-            all_projects=list_projects(db_path=db_path),
+            all_projects=all_projects,
             model=chat_model,
             images=images_base64 or None,
             scope=effective_scope,
@@ -893,6 +906,25 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
                 "(Apple Notes proposal blocked: Apple Notes integration is disabled.)"
             )
         else:
+            referenced_project = referenced_project_from_message(
+                cleaned,
+                [str(project.get("relative_path") or "") for project in all_projects],
+            )
+            if (
+                referenced_project
+                and note_content_looks_like_project_placeholder(
+                    parsed_note_proposal["content"],
+                    title=parsed_note_proposal["title"],
+                    project_rel_path=referenced_project,
+                )
+            ):
+                fallback_content = build_project_note_content(
+                    referenced_project,
+                    parsed_note_proposal["title"],
+                    retrieved,
+                )
+                if fallback_content:
+                    parsed_note_proposal["content"] = fallback_content
             try:
                 resolved_folder = resolve_note_folder(
                     folder=parsed_note_proposal["folder"],

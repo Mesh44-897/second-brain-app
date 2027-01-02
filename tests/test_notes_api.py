@@ -823,6 +823,101 @@ def test_chat_note_proposal_resolves_folder_requires_approval_and_syncs(
         reset_notes_client()
 
 
+def test_chat_project_note_placeholder_is_replaced_with_project_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_headers
+) -> None:
+    state_path = tmp_path / "state.json"
+    _seed_state(state_path)
+    state = read_state(state_path)
+    state["folders"].append(
+        make_folder(
+            "iCloud",
+            "Home Projects",
+            folder_id="folder-home",
+            account_id="acct-icloud",
+        )
+    )
+    write_state(state_path, state)
+    _setup_env(tmp_path, monkeypatch, state_path)
+    project_rel = "2027/under-stairs-shoe-rack"
+    monkeypatch.setattr(
+        main,
+        "hybrid_retrieve",
+        lambda *_args, **_kwargs: [
+            {
+                "project_rel_path": project_rel,
+                "file_rel_path": "measurements.md",
+                "content": "Width 900mm; height 1800mm.",
+                "matched_by": ["keyword"],
+                "rrf_score": 0.5,
+            },
+            {
+                "project_rel_path": project_rel,
+                "file_rel_path": "next-actions.md",
+                "content": "Order brackets and paint the panels.",
+                "matched_by": ["keyword"],
+                "rrf_score": 0.4,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        main,
+        "query_ollama",
+        lambda *_args, **_kwargs: {
+            "reply": (
+                "Prepared an Apple Note proposal for review.\n"
+                '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "account": "iCloud", '
+                '"title": "Under-stairs shoe rack", '
+                '"content": "Under-stairs shoe rack '
+                '(projects/2027/under-stairs-shoe-rack/) in notes"} NOTE_PROPOSAL>'
+            ),
+            "input_tokens": 3,
+            "output_tokens": 2,
+            "total_tokens": 5,
+        },
+    )
+    client = TestClient(app)
+    try:
+        assert client.post("/api/notes/refresh", headers=auth_headers).status_code == 200
+        response = client.post(
+            "/chat",
+            json={
+                "message": (
+                    "add projects/2027/under-stairs-shoe-rack/ to my MAC notes "
+                    "under Home Projects"
+                )
+            },
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert "NOTE_PROPOSAL" not in body["reply"]
+        proposal = body["pending_note_proposal"]
+        assert proposal is not None
+        assert "Project: Under-stairs shoe rack" in proposal["content"]
+        assert "Path: projects/2027/under-stairs-shoe-rack/" in proposal["content"]
+        assert "Width 900mm; height 1800mm." in proposal["content"]
+        assert "Order brackets and paint the panels." in proposal["content"]
+
+        approved = client.post(
+            f"/api/notes/proposals/{proposal['id']}/decide",
+            json={"approve": True},
+            headers=auth_headers,
+        )
+        assert approved.status_code == 200
+        outcome = approved.json()
+        created = next(
+            note
+            for note in read_state(state_path)["notes"]
+            if note["id"] == outcome["note_id"]
+        )
+        assert "Width 900mm; height 1800mm." in created["body_html"]
+        assert "Order brackets and paint the panels." in created["body_html"]
+    finally:
+        client.close()
+        reset_notes_client()
+
+
 def test_chat_note_proposal_blocked_when_notes_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_headers
 ) -> None:

@@ -12,6 +12,9 @@ API_BASE = os.getenv("SB_API_BASE", f"http://{LOOPBACK_IP}:8000").rstrip("/")
 # Full Apple Notes exports can take several minutes (MCP timeout is 900s by
 # default plus embedding time), so Refresh Notes must not use the 60s default.
 API_NOTES_REFRESH_TIMEOUT_SECONDS = 1200.0
+# Apple Notes write approvals can also wait for AppleScript and the MCP timeout,
+# so approve/reject actions must not use the 60s default API timeout.
+API_NOTES_DECISION_TIMEOUT_SECONDS = 1200.0
 # Local chat waits up to 300s for Ollama on the backend; leave headroom so a
 # structured backend error is shown instead of a client-side timeout.
 API_CHAT_TIMEOUT_SECONDS = 330.0
@@ -1421,35 +1424,64 @@ with tab_approvals:
                 key=f"note_app_{item['id']}",
                 type="primary",
             ):
-                dec = api_post(
-                    f"/api/notes/proposals/{item['id']}/decide",
-                    {"approve": True},
-                )
-                if dec.status_code == 200:
-                    outcome = dec.json()
-                    notice = (
-                        f"Approved and executed Apple Notes change "
-                        f"({outcome.get('action_type')})."
-                    )
-                    st.session_state.notes_notice = notice
-                    st.session_state.approvals_notice = notice
-                    st.rerun()
-                else:
-                    st.error(response_error_detail(dec, "Apple Notes approval failed."))
-            if col_r.button("Reject", key=f"note_rej_{item['id']}"):
-                rej = api_post(
-                    f"/api/notes/proposals/{item['id']}/decide",
-                    {"approve": False},
-                )
-                if rej.status_code == 200:
-                    st.session_state.approvals_notice = (
-                        "Apple Notes proposal rejected."
-                    )
-                    st.rerun()
-                else:
+                try:
+                    with st.spinner(
+                        "Applying Apple Notes change. This can take a minute..."
+                    ):
+                        dec = api_post(
+                            f"/api/notes/proposals/{item['id']}/decide",
+                            {"approve": True},
+                            timeout=API_NOTES_DECISION_TIMEOUT_SECONDS,
+                        )
+                except httpx2.ReadTimeout:
                     st.error(
-                        response_error_detail(rej, "Could not reject note proposal.")
+                        "Apple Notes approval is still running on the backend and "
+                        "the client timed out waiting. Do not approve it again. "
+                        "Wait a moment, then refresh the page, click Refresh Notes, "
+                        "and check Pending Approvals before retrying."
                     )
+                except httpx2.RequestError:
+                    st.error(
+                        "Could not reach the backend while applying the Apple Notes "
+                        "change. Check that the backend is running, then click "
+                        "Refresh Notes to verify whether it completed."
+                    )
+                else:
+                    if dec.status_code == 200:
+                        outcome = dec.json()
+                        notice = (
+                            f"Approved and executed Apple Notes change "
+                            f"({outcome.get('action_type')})."
+                        )
+                        st.session_state.notes_notice = notice
+                        st.session_state.approvals_notice = notice
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(dec, "Apple Notes approval failed.")
+                        )
+            if col_r.button("Reject", key=f"note_rej_{item['id']}"):
+                try:
+                    rej = api_post(
+                        f"/api/notes/proposals/{item['id']}/decide",
+                        {"approve": False},
+                        timeout=API_NOTES_DECISION_TIMEOUT_SECONDS,
+                    )
+                except httpx2.RequestError:
+                    st.error(
+                        "Could not reach the backend while rejecting the Apple Notes "
+                        "proposal."
+                    )
+                else:
+                    if rej.status_code == 200:
+                        st.session_state.approvals_notice = (
+                            "Apple Notes proposal rejected."
+                        )
+                        st.rerun()
+                    else:
+                        st.error(
+                            response_error_detail(rej, "Could not reject note proposal.")
+                        )
 
 with tab_notes:
     st.subheader("Apple Notes")

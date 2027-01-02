@@ -7,10 +7,13 @@ import pytest
 from backend import main
 from backend.notes_chat import (
     VALID_SCOPES,
+    build_project_note_content,
     extract_note_proposal_from_reply,
     message_mentions_both,
     message_mentions_notes,
     normalize_scope,
+    note_content_looks_like_project_placeholder,
+    referenced_project_from_message,
     resolve_chat_scope,
 )
 
@@ -98,6 +101,16 @@ def test_note_proposal_extraction_is_clean_and_validated() -> None:
     assert "Line A" in parsed_literal["content"]
     assert "Line B" in parsed_literal["content"]
 
+    for closing in (">", ">>"):
+        short_marker = (
+            '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "Shoe Rack", '
+            f'"content": "Line one\\nLine two"}} NOTE_PROPOSAL{closing}'
+        )
+        clean_short, parsed_short = extract_note_proposal_from_reply(short_marker)
+        assert clean_short == ""
+        assert parsed_short is not None
+        assert parsed_short["content"] == "Line one\nLine two"
+
     for invalid in (
         '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "", "content": "Body"} NOTE_PROPOSAL>>>',
         '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "Title", "content": " "} NOTE_PROPOSAL>>>',
@@ -107,6 +120,73 @@ def test_note_proposal_extraction_is_clean_and_validated() -> None:
         clean_invalid, parsed_invalid = extract_note_proposal_from_reply(invalid)
         assert parsed_invalid is None
         assert "NOTE_PROPOSAL" not in clean_invalid
+
+
+def test_project_note_placeholder_detection_and_fallback_content() -> None:
+    rel = "2027/under-stairs-shoe-rack"
+    title = "Under-stairs shoe rack"
+    assert (
+        referenced_project_from_message(
+            "add projects/2027/under-stairs-shoe-rack/ to my MAC notes",
+            [rel],
+        )
+        == rel
+    )
+    assert (
+        referenced_project_from_message(
+            "add projects/2027/a/ and projects/2027/b/ to notes",
+            ["2027/a", "2027/b"],
+        )
+        is None
+    )
+
+    assert note_content_looks_like_project_placeholder(
+        "Under-stairs shoe rack (projects/2027/under-stairs-shoe-rack/) in notes",
+        title=title,
+        project_rel_path=rel,
+    )
+    assert note_content_looks_like_project_placeholder(
+        title,
+        title=title,
+        project_rel_path=rel,
+    )
+    detailed = (
+        "Project: Under-stairs shoe rack\n"
+        "Path: projects/2027/under-stairs-shoe-rack/\n\n"
+        "measurements.md\nWidth 900mm; height 1800mm.\n\n"
+        "next-actions.md\nOrder brackets and paint the panels."
+    )
+    assert not note_content_looks_like_project_placeholder(
+        detailed,
+        title=title,
+        project_rel_path=rel,
+    )
+
+    chunks = [
+        {
+            "project_rel_path": rel,
+            "file_rel_path": "measurements.md",
+            "content": "Width 900mm; height 1800mm.",
+        },
+        {
+            "project_rel_path": rel,
+            "file_rel_path": "next-actions.md",
+            "content": "Order brackets and paint the panels.",
+        },
+        {
+            "project_rel_path": "2027/other-project",
+            "file_rel_path": "README.md",
+            "content": "Unrelated project content.",
+        },
+    ]
+    fallback = build_project_note_content(rel, title, chunks)
+    assert "Project: Under-stairs shoe rack" in fallback
+    assert "Path: projects/2027/under-stairs-shoe-rack/" in fallback
+    assert "measurements.md" in fallback
+    assert "Width 900mm; height 1800mm." in fallback
+    assert "next-actions.md" in fallback
+    assert "Unrelated project content." not in fallback
+    assert build_project_note_content(rel, title, []) == ""
 
 
 def test_note_system_prompt_lists_synced_folders_only_for_notes_scopes() -> None:
@@ -119,6 +199,9 @@ def test_note_system_prompt_lists_synced_folders_only_for_notes_scopes() -> None
     )
     assert "RULE 3" in notes_prompt
     assert "NOTE_PROPOSAL" in notes_prompt
+    assert "useful note body" in notes_prompt
+    assert "plain-text sections" in notes_prompt
+    assert "End the block with exactly NOTE_PROPOSAL>>>" in notes_prompt
     assert "/Home Projects (iCloud)" in notes_prompt
     assert "/Notes (iCloud)" in notes_prompt
 
