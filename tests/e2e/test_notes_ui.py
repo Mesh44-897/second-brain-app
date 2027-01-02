@@ -623,3 +623,76 @@ def test_notes_chat_scope_phrase_routing_citations_and_notes_warning(page, stack
     expect(
         _notes_panel(page).get_by_text("Not authorized", exact=False)
     ).to_be_visible()
+
+
+def test_chat_note_proposal_approval_and_folder_visibility(page, stack) -> None:
+    setup_account(page, stack.frontend_url)
+    state = _read_notes_state(stack)
+    if not any(folder.get("name") == "Home Projects" for folder in state["folders"]):
+        from tests.fake_notes_mcp import make_folder
+
+        state["folders"].append(
+            make_folder(
+                "iCloud",
+                "Home Projects",
+                folder_id="folder-home",
+                account_id="acct-icloud",
+            )
+        )
+        _write_notes_state(stack, state)
+    _refresh_notes(page)
+
+    open_tab(page, "Local AI Chat")
+    send_chat(
+        page,
+        "SAVE_APPLE_NOTE_HOME Add this to Mac Notes under Home Projects",
+    )
+    chat_panel = page.get_by_role("tabpanel", name="Local AI Chat")
+    expect(
+        chat_panel.get_by_text(
+            "Prepared an Apple Note proposal for review.", exact=False
+        )
+    ).to_be_visible(timeout=20_000)
+    expect(page.get_by_role("tab", name="Pending Approvals (1)")).to_be_visible(
+        timeout=20_000
+    )
+    assert not any(
+        note["title"] == "Under Stairs Shoe Rack"
+        for note in _read_notes_state(stack)["notes"]
+    )
+
+    open_tab(page, "Pending Approvals")
+    approvals = page.get_by_role("tabpanel", name=re.compile("^Pending Approvals"))
+    expect(approvals.get_by_text("Create Apple Note")).to_be_visible(
+        timeout=20_000
+    )
+    expect(
+        approvals.get_by_text(
+            "Apple Notes / iCloud · /Home Projects / Under Stairs Shoe Rack",
+            exact=True,
+        )
+    ).to_be_visible()
+    approvals.get_by_role("button", name="Approve Apple Notes Change").click()
+    _wait_until(
+        lambda: any(
+            note["title"] == "Under Stairs Shoe Rack"
+            and note.get("folder_id") == "folder-home"
+            for note in _read_notes_state(stack)["notes"]
+        ),
+        message="approved chat Apple Note created in Home Projects",
+    )
+    expect(page.get_by_role("tab", name="Pending Approvals (0)")).to_be_visible(
+        timeout=20_000
+    )
+
+    _refresh_notes(page)
+    panel = _notes_panel(page)
+    expect(
+        panel.get_by_role("button", name="Home Projects (1)", exact=True)
+    ).to_be_visible(timeout=20_000)
+    panel.get_by_role("button", name="Home Projects (1)", exact=True).click()
+    expect(
+        panel.get_by_role(
+            "button", name=re.compile(r"^Under Stairs Shoe Rack · \x2fHome Projects")
+        )
+    ).to_be_visible(timeout=20_000)

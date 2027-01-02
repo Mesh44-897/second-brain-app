@@ -41,9 +41,11 @@ you explicitly approve a public web search query.
   branches. Click a folder for only its direct notes, or an account root for
   all notes in that account. Folder actions stay read-only. New note proposals
   default to the selected folder and show the full account and path. Chat can
-  search
+  propose creating a note in a synced folder for approval; folder names, paths,
+  and IDs are resolved against the mirror, and missing, ambiguous, or trash
+  folders are blocked before queueing. Chat can search
   `Projects` (default), `Notes`, or `Both`, with deterministic phrases such as
-  "In my notes..." and citations like
+  "In my notes..." or "Add this to Mac Notes under Home Projects" and citations like
   `[Source: Apple Notes / iCloud · /Notes / Title]`. Locked notes are skipped
   and counted, notes with attachments are flagged, and attachment-note body
   text, checklists, and tables are extracted server-side in stripped form and

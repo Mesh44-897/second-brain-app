@@ -96,8 +96,13 @@ def create_project(
             page.get_by_text("New Project", exact=True).click()
             expect(name_input).to_be_visible()
         name_input.fill(display_name)
-        if year is not None:
-            page.get_by_label("Starting Year").fill(str(year))
+        effective_year = year
+        if effective_year is None:
+            match = re.match(r"^(\d{4})/", rel_path)
+            if match:
+                effective_year = int(match.group(1))
+        if effective_year is not None:
+            page.get_by_label("Starting Year").fill(str(effective_year))
         if description:
             page.get_by_label("Description (optional)").fill(description)
         if starter_files is not None:

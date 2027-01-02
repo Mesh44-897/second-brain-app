@@ -660,3 +660,205 @@ def test_chat_notes_warning_on_retrieval_failure_is_non_fatal(
     finally:
         client.close()
         reset_notes_client()
+
+
+def test_chat_note_proposal_resolves_folder_requires_approval_and_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_headers
+) -> None:
+    state_path = tmp_path / "state.json"
+    _seed_state(state_path)
+    state = read_state(state_path)
+    state["folders"].append(
+        make_folder(
+            "iCloud",
+            "Home Projects",
+            folder_id="folder-home",
+            account_id="acct-icloud",
+        )
+    )
+    write_state(state_path, state)
+    _setup_env(tmp_path, monkeypatch, state_path)
+    calls: list[dict] = []
+
+    def fake_query_ollama(message, **kwargs):
+        calls.append({"message": message, **kwargs})
+        return {
+            "reply": (
+                "Prepared an Apple Note proposal for review.\n"
+                '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "account": "iCloud", '
+                '"title": "Under Stairs Shoe Rack", '
+                '"content": "Plan the under stairs shoe rack."} NOTE_PROPOSAL>>>'
+            ),
+            "input_tokens": 3,
+            "output_tokens": 2,
+            "total_tokens": 5,
+        }
+
+    monkeypatch.setattr(main, "query_ollama", fake_query_ollama)
+    client = TestClient(app)
+    try:
+        refreshed = client.post("/api/notes/refresh", headers=auth_headers)
+        assert refreshed.status_code == 200
+
+        response = client.post(
+            "/chat",
+            json={
+                "message": (
+                    "Add projects/2027/under-stairs-shoe-rack/ to Mac Notes "
+                    "under Home Projects"
+                )
+            },
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["scope_used"] == "both"
+        assert body["pending_proposal"] is None
+        assert "NOTE_PROPOSAL" not in body["reply"]
+        assert calls[-1]["notes_enabled"] is True
+        prompt_folders = calls[-1]["note_folders"]
+        assert {"account": "iCloud", "path": "/Home Projects"} in prompt_folders
+        assert all(folder["path"] != "/Recently Deleted" for folder in prompt_folders)
+
+        proposal = body["pending_note_proposal"]
+        assert proposal is not None
+        assert proposal["action_type"] == "note_create"
+        assert proposal["status"] == "pending"
+        assert proposal["account"] == "iCloud"
+        assert proposal["folder"] == "Home Projects"
+        assert proposal["folder_id"] == "folder-home"
+        assert proposal["folder_path"] == "/Home Projects"
+        assert proposal["title"] == "Under Stairs Shoe Rack"
+        assert proposal["content"] == "Plan the under stairs shoe rack."
+        assert "Apple Notes / iCloud · /Home Projects / Under Stairs Shoe Rack" == (
+            proposal["target_display"]
+        )
+
+        pending = client.get("/api/notes/proposals", headers=auth_headers).json()
+        assert [item["id"] for item in pending["proposals"]] == [proposal["id"]]
+        assert len(read_state(state_path)["notes"]) == 3
+
+        approved = client.post(
+            f"/api/notes/proposals/{proposal['id']}/decide",
+            json={"approve": True},
+            headers=auth_headers,
+        )
+        assert approved.status_code == 200
+        outcome = approved.json()
+        assert outcome["status"] == "executed"
+        assert outcome["action_type"] == "note_create"
+        after = read_state(state_path)
+        assert len(after["notes"]) == 4
+        created = next(
+            note for note in after["notes"] if note["id"] == outcome["note_id"]
+        )
+        assert created["title"] == "Under Stairs Shoe Rack"
+        assert created["folder"] == "Home Projects"
+        assert created["folder_id"] == "folder-home"
+
+        # Refresh the mirror and verify the approved note appears in Home Projects.
+        assert client.post("/api/notes/refresh", headers=auth_headers).status_code == 200
+        folder_notes = client.get(
+            "/api/notes/folder-notes",
+            params={
+                "account_id": "acct-icloud",
+                "account": "iCloud",
+                "folder_id": "folder-home",
+            },
+            headers=auth_headers,
+        )
+        assert folder_notes.status_code == 200
+        titles = [note["title"] for note in folder_notes.json()["notes"]]
+        assert titles == ["Under Stairs Shoe Rack"]
+
+        # Unknown folders and unparseable blocks are blocked without queueing.
+        def fake_missing_folder(message, **kwargs):
+            return {
+                "reply": (
+                    '<<<NOTE_PROPOSAL {"folder": "Missing Folder", "title": "T", '
+                    '"content": "Body"} NOTE_PROPOSAL>>>'
+                ),
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "total_tokens": 2,
+            }
+
+        monkeypatch.setattr(main, "query_ollama", fake_missing_folder)
+        blocked = client.post(
+            "/chat",
+            json={"message": "Add this to Mac Notes under Missing Folder"},
+            headers=auth_headers,
+        )
+        assert blocked.status_code == 200
+        blocked_body = blocked.json()
+        assert blocked_body["pending_note_proposal"] is None
+        assert "Apple Notes proposal blocked" in blocked_body["reply"]
+        assert "not found" in blocked_body["reply"]
+        assert client.get("/api/notes/proposals", headers=auth_headers).json() == {
+            "proposals": []
+        }
+
+        monkeypatch.setattr(
+            main,
+            "query_ollama",
+            lambda *_args, **_kwargs: {
+                "reply": "Bad block <<<NOTE_PROPOSAL not-json NOTE_PROPOSAL>>>",
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "total_tokens": 2,
+            },
+        )
+        malformed = client.post(
+            "/chat",
+            json={"message": "Add this to Mac Notes under Home Projects"},
+            headers=auth_headers,
+        )
+        assert malformed.status_code == 200
+        malformed_body = malformed.json()
+        assert malformed_body["pending_note_proposal"] is None
+        assert "could not be parsed" in malformed_body["reply"]
+        assert "NOTE_PROPOSAL" not in malformed_body["reply"]
+    finally:
+        client.close()
+        reset_notes_client()
+
+
+def test_chat_note_proposal_blocked_when_notes_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_headers
+) -> None:
+    monkeypatch.setenv("SB_DB_PATH", str(tmp_path / "app.db"))
+    monkeypatch.setenv("SB_PROJECTS_ROOT", str(tmp_path / "projects"))
+    monkeypatch.setenv("SB_QDRANT_PATH", str(tmp_path / "qdrant"))
+    monkeypatch.setenv("SB_NOTES_ENABLED", "0")
+    monkeypatch.setattr(main, "sync_all_indexes", lambda **_kwargs: {})
+    monkeypatch.setattr(main, "hybrid_retrieve", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
+        main,
+        "query_ollama",
+        lambda *_args, **_kwargs: {
+            "reply": (
+                '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "T", '
+                '"content": "Body"} NOTE_PROPOSAL>>>'
+            ),
+            "input_tokens": 1,
+            "output_tokens": 1,
+            "total_tokens": 2,
+        },
+    )
+    client = TestClient(app)
+    try:
+        response = client.post(
+            "/chat",
+            json={"message": "Add this to Mac Notes under Home Projects"},
+            headers=auth_headers,
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["pending_note_proposal"] is None
+        assert "disabled" in body["reply"].lower()
+        assert client.get("/api/notes/proposals", headers=auth_headers).json() == {
+            "proposals": []
+        }
+    finally:
+        client.close()
+        reset_notes_client()

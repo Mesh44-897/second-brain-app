@@ -7,6 +7,7 @@ import pytest
 from backend import main
 from backend.notes_chat import (
     VALID_SCOPES,
+    extract_note_proposal_from_reply,
     message_mentions_both,
     message_mentions_notes,
     normalize_scope,
@@ -25,6 +26,9 @@ from backend.notes_chat import (
         "Open the notes app and look up garden",
         "What is in the note titled Garden Plans?",
         "I stored that in a note last week",
+        "Add this to Mac Notes under Home Projects",
+        "Save this in macOS Notes",
+        "Add this to iCloud Notes under Home Projects",
     ],
 )
 def test_deterministic_phrase_routing_to_notes(message: str) -> None:
@@ -46,6 +50,102 @@ def test_deterministic_phrase_routing_to_both(message: str) -> None:
     assert message_mentions_both(message) is True
     assert resolve_chat_scope(message) == "both"
     assert resolve_chat_scope(message, "projects") == "both"
+
+
+def test_project_reference_plus_notes_routes_to_both() -> None:
+    message = "Add projects/2027/under-stairs-shoe-rack/ to Mac Notes under Home Projects"
+    assert message_mentions_notes(message) is True
+    assert resolve_chat_scope(message) == "both"
+    assert resolve_chat_scope("Add this project to my notes under Home Projects") == "both"
+    assert resolve_chat_scope("Add this to Mac Notes under Home Projects") == "notes"
+
+
+def test_note_proposal_extraction_is_clean_and_validated() -> None:
+    raw = (
+        "I prepared an Apple Note proposal.\n"
+        '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "account": "iCloud", '
+        '"title": "Shoe Rack", "content": "Line one\\nLine two"} NOTE_PROPOSAL>>>'
+    )
+    clean, parsed = extract_note_proposal_from_reply(raw)
+    assert "NOTE_PROPOSAL" not in clean
+    assert parsed == {
+        "account": "iCloud",
+        "folder": "/Home Projects",
+        "folder_id": "",
+        "title": "Shoe Rack",
+        "content": "Line one\nLine two",
+    }
+
+    alias_raw = (
+        '<<<NOTE_PROPOSAL {"folder_path": "Home Projects", "title": "Stairs", '
+        '"content": "First\nSecond"} NOTE_PROPOSAL>>>'
+    )
+    clean_alias, parsed_alias = extract_note_proposal_from_reply(alias_raw)
+    assert clean_alias == ""
+    assert parsed_alias is not None
+    assert parsed_alias["folder"] == "Home Projects"
+    assert parsed_alias["content"] == "First\nSecond"
+
+    # Literal newlines from a small local model are tolerated narrowly.
+    literal_newline = (
+        '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "T", '
+        '"content": "Line A\nLine B"} NOTE_PROPOSAL>>>'
+    )
+    _clean, parsed_literal = extract_note_proposal_from_reply(
+        literal_newline.replace("\\n", "\n")
+    )
+    assert parsed_literal is not None
+    assert "Line A" in parsed_literal["content"]
+    assert "Line B" in parsed_literal["content"]
+
+    for invalid in (
+        '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "", "content": "Body"} NOTE_PROPOSAL>>>',
+        '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "title": "Title", "content": " "} NOTE_PROPOSAL>>>',
+        '<<<NOTE_PROPOSAL {"title": "Title", "content": "Body"} NOTE_PROPOSAL>>>',
+        "<<<NOTE_PROPOSAL not-json NOTE_PROPOSAL>>>",
+    ):
+        clean_invalid, parsed_invalid = extract_note_proposal_from_reply(invalid)
+        assert parsed_invalid is None
+        assert "NOTE_PROPOSAL" not in clean_invalid
+
+
+def test_note_system_prompt_lists_synced_folders_only_for_notes_scopes() -> None:
+    folders = [
+        {"account": "iCloud", "path": "/Home Projects"},
+        {"account": "iCloud", "path": "/Notes"},
+    ]
+    notes_prompt = main.build_system_prompt(
+        None, all_projects=[], scope="notes", note_folders=folders
+    )
+    assert "RULE 3" in notes_prompt
+    assert "NOTE_PROPOSAL" in notes_prompt
+    assert "/Home Projects (iCloud)" in notes_prompt
+    assert "/Notes (iCloud)" in notes_prompt
+
+    both_prompt = main.build_system_prompt(
+        "2027/under-stairs-shoe-rack",
+        all_projects=[],
+        scope="both",
+        note_folders=folders,
+    )
+    assert "NOTE_PROPOSAL" in both_prompt
+    assert "PROPOSAL" in both_prompt
+
+    projects_prompt = main.build_system_prompt(
+        "2027/under-stairs-shoe-rack",
+        all_projects=[],
+        scope="projects",
+        note_folders=folders,
+    )
+    assert "RULE 3" not in projects_prompt
+    assert "NOTE_PROPOSAL" not in projects_prompt
+    assert "PROPOSAL" in projects_prompt
+
+    disabled_prompt = main.build_system_prompt(
+        None, all_projects=[], scope="notes", note_folders=folders, notes_enabled=False
+    )
+    assert "RULE 3" not in disabled_prompt
+    assert "NOTE_PROPOSAL" not in disabled_prompt
 
 
 def test_default_projects_and_explicit_scope_precedence() -> None:

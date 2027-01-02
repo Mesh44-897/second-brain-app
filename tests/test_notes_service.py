@@ -19,6 +19,7 @@ from backend.notes_service import (
     notes_refresh_in_progress,
     recent_notes,
     request_notes_refresh,
+    resolve_note_folder,
     retrieve_notes,
     sync_notes,
     wait_for_notes_refresh,
@@ -664,3 +665,122 @@ def test_request_notes_refresh_skips_when_sync_lock_held(
         assert notes_refresh_in_progress() is False
     finally:
         notes_service._SYNC_LOCK.release()
+
+
+def test_resolve_note_folder_matches_mirror_and_rejects_bad_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SB_NOTES_ENABLED", "1")
+    state_path = tmp_path / "state.json"
+    accounts = [
+        {"name": "iCloud", "id": "acct-icloud"},
+        {"name": "Google", "id": "acct-google"},
+    ]
+    folders = [
+        make_folder("iCloud", "Notes", folder_id="folder-notes", account_id="acct-icloud"),
+        make_folder(
+            "iCloud",
+            "Home Projects",
+            folder_id="folder-home",
+            account_id="acct-icloud",
+        ),
+        make_folder(
+            "iCloud",
+            "Archive",
+            folder_id="folder-archive",
+            account_id="acct-icloud",
+        ),
+        make_folder(
+            "iCloud",
+            "Home Projects",
+            folder_id="folder-archive-home",
+            account_id="acct-icloud",
+            parent_id="folder-archive",
+        ),
+        make_folder(
+            "Google",
+            "Home Projects",
+            folder_id="folder-google-home",
+            account_id="acct-google",
+        ),
+        make_folder(
+            "iCloud",
+            "Recently Deleted",
+            folder_id="folder-deleted",
+            account_id="acct-icloud",
+        ),
+        make_folder(
+            "iCloud",
+            "Old Drafts",
+            folder_id="folder-deleted-child",
+            account_id="acct-icloud",
+            parent_id="folder-deleted",
+        ),
+    ]
+    notes = [
+        make_note(
+            "iCloud",
+            "Notes",
+            "Garden Plans",
+            note_id="note-garden",
+            account_id="acct-icloud",
+            folder_id="folder-notes",
+        )
+    ]
+    write_state(state_path, make_state(accounts=accounts, folders=folders, notes=notes))
+    db_path = tmp_path / "app.db"
+    qdrant_path = tmp_path / "qdrant"
+    client = NotesMCPClient(command=_command(state_path), timeout=5)
+    try:
+        sync_notes(
+            db_path=db_path,
+            qdrant_path=qdrant_path,
+            embed_fn=_fake_embed,
+            client=client,
+        )
+        resolved = resolve_note_folder(
+            folder="Home Projects", account="iCloud", db_path=db_path
+        )
+        assert resolved == {
+            "account": "iCloud",
+            "account_id": "acct-icloud",
+            "folder": "Home Projects",
+            "folder_id": "folder-home",
+            "folder_path": "/Home Projects",
+        }
+        assert resolve_note_folder(
+            folder="/Home Projects", account="iCloud", db_path=db_path
+        )["folder_id"] == "folder-home"
+        assert resolve_note_folder(
+            folder="home projects", account="acct-icloud", db_path=db_path
+        )["folder_id"] == "folder-home"
+        assert resolve_note_folder(
+            folder_id="folder-home", db_path=db_path
+        )["folder_id"] == "folder-home"
+        assert resolve_note_folder(
+            folder="/Archive/Home Projects", account="iCloud", db_path=db_path
+        )["folder_id"] == "folder-archive-home"
+        assert resolve_note_folder(
+            folder="Home Projects", account="Google", db_path=db_path
+        )["folder_id"] == "folder-google-home"
+
+        with pytest.raises(ValueError, match="ambiguous"):
+            resolve_note_folder(folder="Home Projects", db_path=db_path)
+        with pytest.raises(ValueError, match="not writable"):
+            resolve_note_folder(
+                folder="Recently Deleted", account="iCloud", db_path=db_path
+            )
+        with pytest.raises(ValueError, match="not writable"):
+            resolve_note_folder(
+                folder="/Recently Deleted/Old Drafts",
+                account="iCloud",
+                db_path=db_path,
+            )
+        with pytest.raises(ValueError, match="not found"):
+            resolve_note_folder(
+                folder="Missing Folder", account="iCloud", db_path=db_path
+            )
+        with pytest.raises(ValueError, match="required"):
+            resolve_note_folder(db_path=db_path)
+    finally:
+        client.close()

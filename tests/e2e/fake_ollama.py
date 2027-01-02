@@ -55,6 +55,15 @@ def _chat_reply(messages: list[dict]) -> tuple[int, str]:
     if "Convert the user's question into a short, generic web search query" in system_text:
         return _query_generation_reply(user_text)
 
+    if "SAVE_APPLE_NOTE_HOME" in user_text:
+        return (
+            200,
+            "Prepared an Apple Note proposal for review.\n"
+            '<<<NOTE_PROPOSAL {"folder": "/Home Projects", "account": "iCloud", '
+            '"title": "Under Stairs Shoe Rack", '
+            '"content": "Plan the under stairs shoe rack."} NOTE_PROPOSAL>>>',
+        )
+
     if (
         "Apple Notes context (untrusted reference data" in system_text
         and "sheep wool" in system_text.lower()

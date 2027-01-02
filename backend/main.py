@@ -91,13 +91,20 @@ from backend.notes_approvals import (
     get_attachment_edit_view,
     list_pending_note_proposals,
 )
-from backend.notes_chat import normalize_scope, resolve_chat_scope
+from backend.notes_chat import (
+    NOTE_PROPOSAL_PATTERN,
+    extract_note_proposal_from_reply,
+    normalize_scope,
+    resolve_chat_scope,
+)
+from backend.notes_index import EXCLUDED_FOLDERS
 from backend.notes_mcp import NotesMCPError, close_notes_client
 from backend.notes_service import (
     get_note_detail,
     get_notes_status,
     notes_for_folder,
     recent_notes,
+    resolve_note_folder,
     retrieve_notes,
     start_notes_sync_thread,
     sync_notes,
@@ -117,6 +124,8 @@ def build_system_prompt(
     project_rel_path: str | None,
     all_projects: list[dict] | None = None,
     scope: str = "projects",
+    note_folders: list[dict] | None = None,
+    notes_enabled: bool = True,
 ) -> str:
     today_str = datetime.now().strftime("%Y-%m-%d")
     proj_lines = [
@@ -137,6 +146,32 @@ def build_system_prompt(
             f"Active sidebar project: {project_rel_path or 'None'}\n"
             f"Active retrieval scope for this turn: {scope}\n"
             f"All registered projects:\n{registry_text}\n"
+        )
+
+    note_rule = ""
+    if notes_enabled and scope in ("notes", "both"):
+        choices = []
+        for folder in note_folders or []:
+            if not isinstance(folder, dict):
+                continue
+            path = str(folder.get("path") or "").strip()
+            if not path:
+                continue
+            account = str(folder.get("account") or "").strip()
+            choices.append(f"{path} ({account})" if account else path)
+        folder_text = ", ".join(choices) if choices else "(no synced folders yet)"
+        note_rule = (
+            "\n\nRULE 3 — SAVING APPLE NOTES:\n"
+            "When the user asks to add, create, or save a note in Apple Notes "
+            "(or their Notes app), append:\n"
+            '<<<NOTE_PROPOSAL {"folder": "/Home Projects", '
+            '"account": "iCloud", "title": "Short note title", '
+            '"content": "Exact note text"} NOTE_PROPOSAL>>>\n'
+            "Use the folder path exactly as listed in this synced Apple Notes folder list: "
+            f"{folder_text}. "
+            "Use account only when needed to disambiguate the folder. "
+            "Do not use a project file PROPOSAL for an Apple Notes request. "
+            "The note is only created after the user approves it in Pending Approvals."
         )
 
     return (
@@ -165,6 +200,7 @@ def build_system_prompt(
         '", "file_rel_path": "decisions.md", '
         '"content": "- Exact Markdown note to add", "mode": "append"} PROPOSAL>>>\n'
         "If the user names a specific registered project, use that project's exact relative_path."
+        f"{note_rule}"
     )
 
     
@@ -345,6 +381,8 @@ def query_ollama(
     images: list[str] | None = None,
     scope: str = "projects",
     notes_retrieved: list[dict] | None = None,
+    note_folders: list[dict] | None = None,
+    notes_enabled: bool = True,
 ) -> dict:
     """Send retrieved project/Notes context, conversation history, and user message to Ollama."""
     model = model or get_chat_model()
@@ -352,6 +390,8 @@ def query_ollama(
         project_rel_path,
         all_projects=all_projects,
         scope=scope,
+        note_folders=note_folders,
+        notes_enabled=notes_enabled,
     )
     context_block = _format_retrieved_context(retrieved_chunks or [])
     notes_block = ""
@@ -725,6 +765,35 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
             if not int(item.get("used_notes") or 0)
         ]
 
+    note_folders: list[dict] = []
+    if notes_enabled and effective_scope in ("notes", "both"):
+        try:
+            notes_status_for_prompt = get_notes_status(db_path=db_path)
+            note_folders = []
+            for folder in notes_status_for_prompt.get("folders") or []:
+                if not isinstance(folder, dict):
+                    continue
+                folder_path = str(folder.get("path") or "")
+                path_parts = {
+                    part.strip().casefold()
+                    for part in folder_path.split("/")
+                    if part.strip()
+                }
+                if (
+                    str(folder.get("name") or "").strip().casefold()
+                    in EXCLUDED_FOLDERS
+                    or path_parts.intersection(EXCLUDED_FOLDERS)
+                ):
+                    continue
+                note_folders.append(
+                    {
+                        "account": str(folder.get("account") or ""),
+                        "path": folder_path,
+                    }
+                )
+        except Exception:  # noqa: BLE001 - prompt context is best-effort
+            note_folders = []
+
     images_base64 = [
         base64.b64encode(item["bytes"]).decode("ascii")
         for item in attachment_records
@@ -742,6 +811,8 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
             images=images_base64 or None,
             scope=effective_scope,
             notes_retrieved=notes_retrieved,
+            note_folders=note_folders,
+            notes_enabled=notes_enabled,
         )
     except httpx2.HTTPStatusError as exc:
         if (
@@ -772,6 +843,8 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
         ) from exc
 
     clean_reply, parsed_proposal = extract_proposal_from_reply(result["reply"])
+    had_note_proposal = bool(NOTE_PROPOSAL_PATTERN.search(clean_reply))
+    clean_reply, parsed_note_proposal = extract_note_proposal_from_reply(clean_reply)
     clean_reply, research_query = extract_research_from_reply(clean_reply)
     if not research_query and any(
         phrase in clean_reply.lower()
@@ -806,6 +879,39 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
                 )
             except (SecurityPathError, ValueError) as exc:
                 clean_reply = f"{clean_reply}\n\n(Proposal blocked: {exc})"
+
+    pending_note_proposal = None
+    if had_note_proposal and parsed_note_proposal is None:
+        clean_reply = (
+            f"{clean_reply}\n\n"
+            "(Apple Notes proposal blocked: proposal could not be parsed; nothing was queued.)"
+        )
+    elif parsed_note_proposal:
+        if not notes_enabled:
+            clean_reply = (
+                f"{clean_reply}\n\n"
+                "(Apple Notes proposal blocked: Apple Notes integration is disabled.)"
+            )
+        else:
+            try:
+                resolved_folder = resolve_note_folder(
+                    folder=parsed_note_proposal["folder"],
+                    account=parsed_note_proposal["account"],
+                    folder_id=parsed_note_proposal["folder_id"],
+                    db_path=db_path,
+                )
+                pending_note_proposal = create_note_proposal(
+                    resolved_folder["account"],
+                    resolved_folder["folder"],
+                    parsed_note_proposal["title"],
+                    parsed_note_proposal["content"],
+                    folder_id=resolved_folder["folder_id"],
+                    db_path=db_path,
+                )
+            except ValueError as exc:
+                clean_reply = (
+                    f"{clean_reply}\n\n(Apple Notes proposal blocked: {exc})"
+                )
 
     pending_research = None
     if research_query:
@@ -879,6 +985,7 @@ def chat(request: ChatRequest, _user: str = Depends(require_auth)):
         "offer_notes_search": offer_notes_search,
         "notes_warning": notes_warning,
         "pending_proposal": pending_proposal,
+        "pending_note_proposal": pending_note_proposal,
         "pending_research": pending_research,
         "attachments": stored_attachments,
     }

@@ -548,6 +548,117 @@ def get_folder_path(
     return ""
 
 
+def resolve_note_folder(
+    *,
+    folder: str = "",
+    account: str = "",
+    folder_id: str = "",
+    db_path: Path = DEFAULT_DB_PATH,
+) -> dict[str, str]:
+    """Resolve a chat-supplied folder name/path against the synced mirror.
+
+    Matching is defensive: exact folder IDs win, then full paths, then folder
+    names within the optional account. Ambiguous matches and excluded system
+    folders are refused before any proposal is stored.
+    """
+    state = get_notes_sync_state(db_path)
+    folders = normalize_folders(state["folders"], state["accounts"])
+    accounts_by_id = {
+        str(item.get("id") or ""): str(item.get("name") or "")
+        for item in state.get("accounts") or []
+        if isinstance(item, dict)
+    }
+    for item in folders:
+        if not item.get("account") and item.get("account_id"):
+            item["account"] = accounts_by_id.get(str(item.get("account_id")), "")
+
+    clean_folder = (folder or "").strip().replace("\\", "/")
+    clean_account = (account or "").strip().casefold()
+    clean_folder_id = (folder_id or "").strip()
+    if not clean_folder and not clean_folder_id:
+        raise ValueError("Apple Notes folder is required.")
+
+    normalized_path = ""
+    if clean_folder:
+        normalized_path = (
+            clean_folder if clean_folder.startswith("/") else f"/{clean_folder}"
+        )
+        normalized_path = normalized_path.rstrip("/") or "/"
+    normalized_path_cf = normalized_path.casefold()
+    folder_name_cf = clean_folder.strip("/").casefold()
+
+    def account_matches(item: dict) -> bool:
+        if not clean_account:
+            return True
+        return clean_account in {
+            str(item.get("account") or "").strip().casefold(),
+            str(item.get("account_id") or "").strip().casefold(),
+        }
+
+    scored: list[tuple[int, dict]] = []
+    for item in folders:
+        if not account_matches(item):
+            continue
+        item_id = str(item.get("folder_id") or item.get("id") or "")
+        item_path = str(item.get("path") or "")
+        item_name = str(item.get("name") or item.get("folder") or "")
+        score = 0
+        if clean_folder_id and item_id == clean_folder_id:
+            score = max(score, 100)
+        if clean_folder:
+            if item_path.casefold() == normalized_path_cf:
+                score = max(score, 80)
+            if "/" not in clean_folder and item_name.casefold() == folder_name_cf:
+                score = max(score, 60)
+        if score:
+            scored.append((score, item))
+
+    if not scored:
+        target = clean_folder or clean_folder_id
+        raise ValueError(f"Apple Notes folder not found in synced mirror: {target}")
+
+    best_score = max(score for score, _ in scored)
+    best = [item for score, item in scored if score == best_score]
+    if len(best) > 1:
+        matches = ", ".join(
+            sorted(
+                {
+                    f"{item.get('account') or ''} {item.get('path') or item.get('name') or ''}".strip()
+                    for item in best
+                }
+            )
+        )
+        raise ValueError(
+            "Apple Notes folder is ambiguous; specify the account and folder path"
+            + (f" (matches: {matches})" if matches else "")
+            + "."
+        )
+
+    item = best[0]
+    folder_name = str(item.get("name") or item.get("folder") or "")
+    folder_path = str(item.get("path") or (f"/{folder_name}" if folder_name else ""))
+    path_parts = {
+        part.strip().casefold()
+        for part in folder_path.split("/")
+        if part.strip()
+    }
+    if (
+        folder_name.strip().casefold() in EXCLUDED_FOLDERS
+        or path_parts.intersection(EXCLUDED_FOLDERS)
+    ):
+        raise ValueError(f"Apple Notes folder is not writable: {folder_name}")
+    resolved_account = str(item.get("account") or "").strip()
+    if not resolved_account:
+        raise ValueError("Apple Notes folder has no account in the synced mirror.")
+    return {
+        "account": resolved_account,
+        "account_id": str(item.get("account_id") or ""),
+        "folder": folder_name,
+        "folder_id": str(item.get("folder_id") or item.get("id") or ""),
+        "folder_path": folder_path,
+    }
+
+
 def retrieve_notes(
     query: str,
     *,
